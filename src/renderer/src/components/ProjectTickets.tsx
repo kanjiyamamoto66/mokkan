@@ -1,6 +1,7 @@
 // 入口のノートの編集画面に出す「このプロジェクトのチケット（未完了）」
 // プロジェクトの進み具合は入口のノートに書かず、チケットだけに持たせる決まりなので、入口からたどれるようにする
 
+import type { FileKey } from '../../../shared/folder'
 import { useMemo } from 'react'
 import { indexProjectTag, projectOpenTickets, type Note } from '../../../shared/note'
 import type { Ticket } from '../../../shared/ticket'
@@ -14,7 +15,7 @@ interface Props {
   tickets: Ticket[]
   /** 今日（YYYY-MM-DD）。これより前の期限は一覧と同じく期限切れの色にする */
   today: string
-  onOpen: (fileName: string) => void
+  onOpen: (key: FileKey) => void
   /** そのタグで絞り込んだ一覧に切り替える */
   onShowTag: (tag: string) => void
 }
@@ -41,9 +42,9 @@ function ProjectTickets({
       ) : (
         <ul>
           {open.slice(0, MAX_ITEMS).map((t) => (
-            <li key={t.fileName}>
+            <li key={t.key}>
               {t.status && <span className={`status ${t.status}`}>{STATUS_LABELS[t.status]}</span>}
-              <button className="link" onClick={() => onOpen(t.fileName)} title={t.fileName}>
+              <button className="link" onClick={() => onOpen(t.key)} title={t.fileName}>
                 {t.title || '（タイトルなし）'}
               </button>
               {t.due && <span className={t.due < today ? 'due overdue' : 'due'}>期限 {t.due}</span>}

@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { pathOfKey, withKey } from './testing'
 import {
   addDays,
   calendarItems,
@@ -12,7 +13,7 @@ import {
 import { DEFAULT_FILTER, type Ticket } from './ticket'
 
 function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
-  return {
+  return withKey({
     fileName: `${partial.id}.md`,
     archived: false,
     fileId: partial.id,
@@ -33,14 +34,14 @@ function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
     modified: null,
     parseError: null,
     ...partial
-  }
+  })
 }
 
 /** テストで見やすいよう、行を「字下げ＋id＋種類＋期間」の文字列にする */
 function outline(rows: GanttRow[]): string[] {
   return rows.map(
     (r) =>
-      `${'  '.repeat(r.depth)}${r.fileName?.replace(/\.md$/, '') ?? r.title} ${r.kind}` +
+      `${'  '.repeat(r.depth)}${pathOfKey(r.fileKey)?.replace(/\.md$/, '') ?? r.title} ${r.kind}` +
       (r.start ? ` ${r.start}~${r.end}` : '') +
       (r.faded ? ' (薄)' : '') +
       (r.warning ? ' ⚠' : '')
@@ -93,7 +94,7 @@ describe('calendarItems', () => {
       DEFAULT_FILTER,
       today
     )
-    expect(items.map((i) => [i.fileName, i.start, i.end, i.overdue])).toEqual([
+    expect(items.map((i) => [pathOfKey(i.key), i.start, i.end, i.overdue])).toEqual([
       ['a.md', '2026-10-20', '2026-10-20', false],
       ['b.md', '2026-10-19', '2026-10-22', false],
       ['e.md', '2026-10-10', '2026-10-10', true]
@@ -106,7 +107,7 @@ describe('calendarItems', () => {
       { ...DEFAULT_FILTER, showDone: true },
       today
     )
-    expect(items.map((i) => [i.fileName, i.overdue])).toEqual([['d.md', false]])
+    expect(items.map((i) => [pathOfKey(i.key), i.overdue])).toEqual([['d.md', false]])
   })
 
   it('祖先のタイトルを一番上から順に持つ（日付のない親や、絞り込みで隠れた親も含める）', () => {
@@ -121,7 +122,7 @@ describe('calendarItems', () => {
       DEFAULT_FILTER,
       today
     )
-    expect(items.map((i) => [i.fileName, i.path])).toEqual([
+    expect(items.map((i) => [pathOfKey(i.key), i.path])).toEqual([
       ['leaf.md', ['引っ越し', '（タイトルなし）']],
       ['solo.md', []],
       ['orphan.md', []]
@@ -137,7 +138,7 @@ describe('calendarItems', () => {
       DEFAULT_FILTER,
       today
     )
-    expect(items.map((i) => [i.fileName, i.tag])).toEqual([
+    expect(items.map((i) => [pathOfKey(i.key), i.tag])).toEqual([
       ['a.md', '仕事'],
       ['b.md', null]
     ])
@@ -159,7 +160,7 @@ describe('calendarItems', () => {
       DEFAULT_FILTER,
       today
     )
-    const byOrder = [...items].sort((a, b) => a.order - b.order).map((i) => i.fileName)
+    const byOrder = [...items].sort((a, b) => a.order - b.order).map((i) => pathOfKey(i.key))
     expect(byOrder).toEqual(['p.md', 'c1.md', 'g.md', 'c2.md', 'y.md', 'x.md'])
   })
 
@@ -186,7 +187,7 @@ describe('ganttRows の状態と期限切れ', () => {
       { ...DEFAULT_FILTER, showDone: true },
       'parent'
     )
-    expect(rows.map((r) => [r.fileName, r.kind, r.status])).toEqual([
+    expect(rows.map((r) => [pathOfKey(r.fileKey), r.kind, r.status])).toEqual([
       ['p.md', 'summary', 'doing'],
       ['c.md', 'milestone', 'done']
     ])
@@ -200,7 +201,10 @@ describe('ganttRows の状態と期限切れ', () => {
     ]
     const filter = { ...DEFAULT_FILTER, showDone: true }
     expect(
-      ganttRows(tickets, filter, 'parent', '2026-10-18').map((r) => [r.fileName, r.overdue])
+      ganttRows(tickets, filter, 'parent', '2026-10-18').map((r) => [
+        pathOfKey(r.fileKey),
+        r.overdue
+      ])
     ).toEqual([
       ['doneLate.md', false],
       ['late.md', true],
@@ -236,7 +240,10 @@ describe('ganttRows（親ごと）', () => {
   })
 
   it('最初は一番上だけ開く（2段目まで見える）', () => {
-    const open = ganttRows(family, DEFAULT_FILTER, 'parent').map((r) => [r.fileName, r.open])
+    const open = ganttRows(family, DEFAULT_FILTER, 'parent').map((r) => [
+      pathOfKey(r.fileKey),
+      r.open
+    ])
     expect(open).toEqual([
       ['p.md', true],
       ['c1.md', false],
@@ -247,7 +254,9 @@ describe('ganttRows（親ごと）', () => {
   })
 
   it('深い階層には、祖先のタイトルの経路を持たせる', () => {
-    const g1 = ganttRows(family, DEFAULT_FILTER, 'parent').find((r) => r.fileName === 'g1.md')!
+    const g1 = ganttRows(family, DEFAULT_FILTER, 'parent').find(
+      (r) => pathOfKey(r.fileKey) === 'g1.md'
+    )!
     expect(g1.path).toEqual(['p', 'c2'])
     expect(g1.depth).toBe(2)
   })
@@ -302,7 +311,7 @@ describe('ganttRows（親ごと）', () => {
       DEFAULT_FILTER,
       'parent'
     )
-    expect(rows.map((r) => r.fileName)).toEqual(['p.md', 'early.md', 'late.md', 'x.md'])
+    expect(rows.map((r) => pathOfKey(r.fileKey))).toEqual(['p.md', 'early.md', 'late.md', 'x.md'])
   })
 })
 

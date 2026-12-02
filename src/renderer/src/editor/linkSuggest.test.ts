@@ -4,7 +4,7 @@
 import { editorViewCtx, type Editor } from '@milkdown/kit/core'
 import { TextSelection } from '@milkdown/kit/prose/state'
 import { afterEach, describe, expect, it } from 'vitest'
-import { findLinkQuery, insertLink } from './linkSuggest'
+import { findLinkQuery, insertLink, insertPlainText } from './linkSuggest'
 import { createMarkdownEditor, getMarkdown } from './markdown'
 
 const editors: Editor[] = []
@@ -105,6 +105,19 @@ describe('リンクを入れる', () => {
     expect(markdown).toBe('[定例 10月](<../notes/20261015-1400-mt01_定例 10月.md>)\n')
     const reopened = await open(markdown)
     expect(getMarkdown(reopened)).toBe(markdown)
+  })
+
+  it('ほかのフォルダのものは、[[ と打った文字を ID の文字に置き換える（リンクにしない）', async () => {
+    const editor = await open('前回の[[てい の続き\n')
+    cursorAfter(editor, '[[てい')
+    editor.action((ctx) => {
+      const view = ctx.get(editorViewCtx)
+      insertPlainText(view, findLinkQuery(view.state)!, '20261015-1400-mt01')
+    })
+    expect(getMarkdown(editor)).toBe('前回の20261015-1400-mt01 の続き\n')
+    // 入れた ID には印が付き、Ctrl+クリックで開ける
+    const root = editor.action((ctx) => ctx.get(editorViewCtx).dom)
+    expect(root.querySelector('.id-link')?.textContent).toBe('20261015-1400-mt01')
   })
 })
 

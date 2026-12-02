@@ -362,6 +362,39 @@ for (const [name, content] of Object.entries(notes)) {
   mkdirSync(dirname(join(tasksDir, 'notes', name)), { recursive: true })
   write(join(tasksDir, 'notes', name), content)
 }
+
+/** 1ページに1行の文字を書いた、小さな PDF（英数字だけ。資料の見本） */
+function samplePdf(text) {
+  const objects = [
+    '<< /Type /Catalog /Pages 2 0 R >>',
+    '<< /Type /Pages /Kids [3 0 R] /Count 1 >>',
+    '<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R /Resources << /Font << /F1 5 0 R >> >> >>',
+    null,
+    '<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>'
+  ]
+  const stream = `BT /F1 24 Tf 72 760 Td (${text}) Tj ET`
+  objects[3] = `<< /Length ${stream.length} >>\nstream\n${stream}\nendstream`
+  let pdf = '%PDF-1.4\n'
+  const offsets = objects.map((body, i) => {
+    const offset = pdf.length
+    pdf += `${i + 1} 0 obj\n${body}\nendobj\n`
+    return offset
+  })
+  const xref = pdf.length
+  pdf += `xref\n0 ${objects.length + 1}\n0000000000 65535 f \n`
+  pdf += offsets.map((o) => `${String(o).padStart(10, '0')} 00000 n \n`).join('')
+  pdf += `trailer\n<< /Size ${objects.length + 1} /Root 1 0 R >>\nstartxref\n${xref}\n%%EOF\n`
+  return pdf
+}
+
+// ノートと同じフォルダに置いた資料（md 以外のファイル。アプリは一覧の「ファイル」に出して開くだけ）
+const attachments = {
+  'A社/見積書_v2.pdf': samplePdf('Estimate v2 (sample)'),
+  'A社/工数表.csv': '作業,時間\n設計,8\n実装,16\n確認,4\n'
+}
+for (const [name, content] of Object.entries(attachments)) {
+  write(join(tasksDir, 'notes', name), content)
+}
 // ノートのテンプレートの見本（アプリの「準備する」と同じ名前で置く）
 mkdirSync(join(tasksDir, 'templates', 'notes'), { recursive: true })
 for (const [name, source] of [
@@ -384,6 +417,20 @@ for (const name of readdirSync(join(root, 'templates', 'skills'))) {
     readFileSync(join(root, 'templates', 'skills', name, 'SKILL.md'), 'utf8')
   )
 }
+// メンバーの一覧（担当者と作成者の名前をそろえる。AI が一覧の名前で書くかを評価で見る）
+write(
+  join(tasksDir, 'MEMBERS.md'),
+  [
+    '---',
+    'members: [高橋, 佐藤, 田中]',
+    '---',
+    '',
+    '# メンバー',
+    '',
+    'このフォルダを使う人の名前です。担当者・作成者はこの名前で書きます。',
+    ''
+  ].join('\n')
+)
 // 時間割：いつもの予定と、今日の時間割
 mkdirSync(join(tasksDir, 'days'), { recursive: true })
 write(

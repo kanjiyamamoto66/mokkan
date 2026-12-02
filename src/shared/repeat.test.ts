@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { withKey } from './testing'
 import {
   buildNextTicket,
   describeRepeat,
@@ -16,7 +17,7 @@ import { parseTicket, type Ticket } from './ticket'
 const template = readFileSync(resolve(__dirname, '../../templates/TEMPLATE.md'), 'utf8')
 
 function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
-  return {
+  return withKey({
     fileName: `${partial.id}.md`,
     archived: false,
     fileId: partial.id,
@@ -37,7 +38,7 @@ function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
     modified: null,
     parseError: null,
     ...partial
-  }
+  })
 }
 
 /** 書式を読んで、anchor の次の日付を返す */

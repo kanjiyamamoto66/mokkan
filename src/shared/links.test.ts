@@ -1,13 +1,20 @@
 import { describe, expect, it } from 'vitest'
 import {
+  encodeLinkPath,
   idFromHref,
+  findById,
   linkCandidates,
   markdownLinkDestination,
   normalizeForSearch,
   relativeLinkPath,
   resolveLinkPath,
-  tasksPathOf
+  splitHref,
+  tasksPathOf,
+  type LinkTarget
 } from './links'
+import { PERSONAL_FOLDER, asFolderId, fileKey, type FolderId } from './folder'
+
+const TEAM = asFolderId('t-0123abcd')
 
 describe('tasksPathOf と resolveLinkPath', () => {
   it('キーを tasks/ からのパスにする', () => {
@@ -64,32 +71,52 @@ describe('idFromHref', () => {
 })
 
 describe('linkCandidates', () => {
+  const target = (
+    fileName: string,
+    id: string | null,
+    title: string,
+    modified: number,
+    folderId: FolderId = PERSONAL_FOLDER
+  ): LinkTarget => ({ key: fileKey(folderId, fileName), folderId, fileName, id, title, modified })
   const targets = [
-    { fileName: 'a.md', id: '20261001-0900-aaaa', title: 'A社に見積書を送る', modified: 1 },
-    { fileName: 'notes/b.md', id: '20261002-0900-bbbb', title: 'A社定例', modified: 3 },
-    { fileName: 'archive/c.md', id: '20261003-0900-cccc', title: 'ケンタくんの件', modified: 2 },
-    { fileName: 'd.md', id: null, title: 'id なし', modified: 9 }
+    target('a.md', '20261001-0900-aaaa', 'A社に見積書を送る', 1),
+    target('notes/b.md', '20261002-0900-bbbb', 'A社定例', 3),
+    target('archive/c.md', '20261003-0900-cccc', 'ケンタくんの件', 2),
+    target('d.md', null, 'id なし', 9),
+    // ほかのフォルダの同じパスのファイルも候補に出す
+    target('a.md', '20261004-0900-dddd', 'チームの件', 0, TEAM)
   ]
+  const x = fileKey(PERSONAL_FOLDER, 'x.md')
 
   it('タイトルか ID の部分一致で、最近更新したものを上に出す。自分と id のないものは出さない', () => {
-    expect(linkCandidates('a社', targets, 'x.md').map((t) => t.fileName)).toEqual([
-      'notes/b.md',
-      'a.md'
-    ])
-    expect(linkCandidates('', targets, 'notes/b.md').map((t) => t.fileName)).toEqual([
-      'archive/c.md',
-      'a.md'
-    ])
-    expect(linkCandidates('0900-cc', targets, 'x.md').map((t) => t.fileName)).toEqual([
-      'archive/c.md'
-    ])
+    expect(linkCandidates('a社', targets, x).map((t) => t.fileName)).toEqual(['notes/b.md', 'a.md'])
+    expect(
+      linkCandidates('', targets, fileKey(PERSONAL_FOLDER, 'notes/b.md')).map((t) => t.key)
+    ).toEqual(['personal:archive/c.md', 'personal:a.md', 't-0123abcd:a.md'])
+    expect(linkCandidates('0900-cc', targets, x).map((t) => t.fileName)).toEqual(['archive/c.md'])
+    // 自分はキーで除く（ほかのフォルダの同じパスのファイルは出す）
+    expect(
+      linkCandidates('', targets, fileKey(PERSONAL_FOLDER, 'a.md')).map((t) => t.key)
+    ).toContain('t-0123abcd:a.md')
   })
 
   it('カタカナとひらがな、全角と半角を区別しない', () => {
-    expect(linkCandidates('けんた', targets, 'x.md').map((t) => t.fileName)).toEqual([
-      'archive/c.md'
-    ])
+    expect(linkCandidates('けんた', targets, x).map((t) => t.fileName)).toEqual(['archive/c.md'])
     expect(normalizeForSearch('ＡＢＣ　カナ')).toBe('abc かな')
+  })
+})
+
+describe('findById', () => {
+  it('同じ ID がいくつかあれば、指定したフォルダのものを先に選ぶ', () => {
+    const files = [
+      { id: 'a', folderId: TEAM, name: 'チーム' },
+      { id: 'a', folderId: PERSONAL_FOLDER, name: '個人' },
+      { id: 'b', folderId: TEAM, name: 'チームだけ' }
+    ]
+    expect(findById(files, 'a', PERSONAL_FOLDER)?.name).toBe('個人')
+    expect(findById(files, 'a', TEAM)?.name).toBe('チーム')
+    expect(findById(files, 'b', PERSONAL_FOLDER)?.name).toBe('チームだけ')
+    expect(findById(files, 'c', PERSONAL_FOLDER)).toBeUndefined()
   })
 })
 
@@ -98,5 +125,40 @@ describe('markdownLinkDestination', () => {
     expect(markdownLinkDestination('../tickets/a_見積.md')).toBe('../tickets/a_見積.md')
     expect(markdownLinkDestination('../tickets/a_定例 10月.md')).toBe('<../tickets/a_定例 10月.md>')
     expect(markdownLinkDestination('a_見積(案).md')).toBe('<a_見積(案).md>')
+  })
+
+  it('ファイル名の %・#・? は書き換え、後ろの #見出し はそのまま付ける', () => {
+    expect(markdownLinkDestination('../tickets/20261201-1000-abcd_#12 の対応.md')).toBe(
+      '<../tickets/20261201-1000-abcd_%2312 の対応.md>'
+    )
+    expect(markdownLinkDestination('a_50%?.md', '#節')).toBe('a_50%25%3F.md#節')
+    expect(encodeLinkPath('a_#1?%.md')).toBe('a_%231%3F%25.md')
+  })
+})
+
+describe('ファイル名に #・?・% があるリンク', () => {
+  const name = '20261201-1000-abcd_#12 の対応.md'
+
+  it('書き換えて書いたリンクを読み、パス・ID・リンク先が見つかる', () => {
+    const href = markdownLinkDestination(`../tickets/${name}`).slice(1, -1)
+    expect(splitHref(href)).toEqual({ path: `../tickets/${name}`, suffix: '' })
+    expect(idFromHref(href)).toBe('20261201-1000-abcd')
+    expect(resolveLinkPath('notes/n.md', href)).toBe(`tickets/${name}`)
+    const odd = markdownLinkDestination('a_50%?.md')
+    expect(resolveLinkPath('a.md', odd)).toBe('tickets/a_50%?.md')
+  })
+
+  it('# をそのまま書いた古いリンクも、ファイル名として読む（見出しの # は後ろとして分ける）', () => {
+    expect(splitHref(`../tickets/${name}`)).toEqual({ path: `../tickets/${name}`, suffix: '' })
+    expect(idFromHref(`../tickets/${name}`)).toBe('20261201-1000-abcd')
+    expect(resolveLinkPath('notes/n.md', `../tickets/${name}`)).toBe(`tickets/${name}`)
+    expect(splitHref(`${name}#見出し`)).toEqual({ path: name, suffix: '#見出し' })
+    // ふつうの見出しへのリンクは、ファイル名の後ろの # で分ける
+    expect(splitHref('20261015-1510-mt02_見積.md#節')).toEqual({
+      path: '20261015-1510-mt02_見積.md',
+      suffix: '#節'
+    })
+    expect(splitHref('old.md#x')).toEqual({ path: 'old.md', suffix: '#x' })
+    expect(splitHref('../notes/%E5%85%B1.md?a')).toEqual({ path: '../notes/共.md', suffix: '?a' })
   })
 })

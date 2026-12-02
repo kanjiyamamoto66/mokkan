@@ -4,14 +4,26 @@
 import { watch, type FSWatcher } from 'chokidar'
 import { randomInt } from 'node:crypto'
 import { existsSync, statSync } from 'node:fs'
-import { mkdir, readdir, readFile, rename, stat, unlink, writeFile } from 'node:fs/promises'
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  readFile,
+  realpath,
+  rename,
+  stat,
+  unlink,
+  writeFile
+} from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { parse } from 'yaml'
 import type {
-  AppState,
+  FolderState,
   CreateNoteRequest,
   FolderStatus,
   FromNoteResult,
+  PathRef,
   RepeatResult,
   RuleFileStatus,
   SaveResult,
@@ -19,31 +31,22 @@ import type {
   TemplateList
 } from '../shared/api'
 import {
-  ARCHIVE_DIR,
   ARCHIVE_PREFIX,
   archivePlan,
   bulkArchiveTargets,
   deleteTargets,
   restoreTargets
 } from '../shared/archive'
+import { PERSONAL_FOLDER, fileKey, type FolderId } from '../shared/folder'
 import {
   NOTE_FIELD_ORDER,
   assigneeField,
   setFields,
   type FieldUpdates
 } from '../shared/frontmatter'
+import { idsOf, type Backlink, type LintItem } from '../shared/lint'
+import { markdownLinkDestination, relativeLinkPath } from '../shared/links'
 import {
-  backlinksOf,
-  lintFiles,
-  replaceLinkDestination,
-  type Backlink,
-  type LintEntry,
-  type LintItem
-} from '../shared/lint'
-import { idFromHref, markdownLinkDestination, relativeLinkPath } from '../shared/links'
-import {
-  COMMON_FOLDER,
-  NOTES_DIR,
   appendHomework,
   attachHomework,
   folderNameError,
@@ -56,39 +59,15 @@ import {
   splitNoteKey,
   type Note
 } from '../shared/note'
+import {
+  formatFileSize,
+  isListedNoteFileName,
+  noteFileIndex,
+  type NoteFile
+} from '../shared/noteFile'
 import { buildNextTicket, findExistingNext, nextSchedule, withTitle } from '../shared/repeat'
-import {
-  compareHits,
-  searchFile,
-  splitTerms,
-  type SearchHit,
-  type SearchOptions
-} from '../shared/search'
-import {
-  TAGS_FILE,
-  isTagsConflictFileName,
-  parseTagColors,
-  setTagColorText,
-  type TagColors
-} from '../shared/tagColor'
+import type { SearchHit, SearchOptions } from '../shared/search'
 import { validDate } from '../shared/schedule'
-import {
-  DAYS_DIR,
-  DEFAULT_WORK_HOURS,
-  ROUTINE_FILE,
-  applyDayEdit,
-  dateOfDayFile,
-  dayEditError,
-  entryLine,
-  isValidDate,
-  newDayText,
-  parseRoutine,
-  routineFor,
-  routineWorkHours,
-  setRoutineWorkHours,
-  type DayEdit,
-  type WorkHours
-} from '../shared/day'
 import {
   fillTemplate,
   formatDate,
@@ -100,27 +79,25 @@ import {
   titledFileName,
   type Ticket
 } from '../shared/ticket'
-import bundledRules from '../../templates/RULES.md?raw'
-import bundledTemplate from '../../templates/TEMPLATE.md?raw'
-import bundledNoteTemplate from '../../templates/NOTE_TEMPLATE.md?raw'
-import bundledAiGuide from '../../templates/AI_GUIDE.md?raw'
-import sampleMeeting from '../../templates/samples/notes/meeting.md?raw'
-import sampleHowto from '../../templates/samples/notes/howto.md?raw'
-import sampleReference from '../../templates/samples/notes/reference.md?raw'
-import sampleExplanation from '../../templates/samples/notes/explanation.md?raw'
-import sampleIndex from '../../templates/samples/notes/index.md?raw'
-import skillTasksFromNote from '../../templates/skills/mokkan-creating-tasks-from-notes/SKILL.md?raw'
-import skillIngestKnowledge from '../../templates/skills/mokkan-ingesting-knowledge/SKILL.md?raw'
-import skillReviewKnowledge from '../../templates/skills/mokkan-reviewing-knowledge/SKILL.md?raw'
-import skillProjectIndex from '../../templates/skills/mokkan-writing-project-indexes/SKILL.md?raw'
-import skillTidyTickets from '../../templates/skills/mokkan-tidying-tickets/SKILL.md?raw'
-import skillPlanningDays from '../../templates/skills/mokkan-planning-days/SKILL.md?raw'
-import { SKILL_NAMES, skillPath, withRuleBundle } from '../shared/ruleFiles'
+import { DayStore } from './store/dayStore'
+import {
+  backlinksTo,
+  fixLinkIn,
+  referencesIn,
+  lintAll,
+  searchFiles,
+  type QueryFile,
+  type ReadFileText
+} from './store/fileQuery'
+import { isErrno } from './store/files'
+import { folderPaths } from './store/folderPaths'
+import { RuleFiles, type ChosenTemplate } from './store/ruleFiles'
+import { TagColorStore } from './store/tagColorStore'
+import { MemberStore } from './store/memberStore'
+import type { PartHost, WatchedPart } from './store/watchedPart'
 
 /** 監視で拾った変更をまとめて画面に送るまでの待ち時間 */
 const EMIT_DELAY_MS = 50
-/** 検索で返す件数の上限 */
-const MAX_SEARCH_HITS = 50
 /** notes/ の下のフォルダを読む深さ（notes/ から何段まで。より深いフォルダのノートは読まない） */
 export const MAX_NOTE_FOLDER_DEPTH = 9
 /** ID が重なったときに作り直す回数の上限 */
@@ -132,55 +109,6 @@ const MAX_CREATE_ATTEMPTS = 10
  */
 function newTicketDefaults(author: string, today: string): FieldUpdates {
   return { start: today, ...(author ? { assignee: author, author } : {}) }
-}
-
-function isErrno(error: unknown, code: string): boolean {
-  return (error as NodeJS.ErrnoException | null)?.code === code
-}
-
-/** skill（AI の作業の手順）の原本。名前は SKILL_NAMES と同じ順 */
-const BUNDLED_SKILLS: Record<(typeof SKILL_NAMES)[number], string> = {
-  'mokkan-creating-tasks-from-notes': skillTasksFromNote,
-  'mokkan-ingesting-knowledge': skillIngestKnowledge,
-  'mokkan-reviewing-knowledge': skillReviewKnowledge,
-  'mokkan-writing-project-indexes': skillProjectIndex,
-  'mokkan-tidying-tickets': skillTidyTickets,
-  'mokkan-planning-days': skillPlanningDays
-}
-
-/**
- * tasks/ に置くルールのファイルと、その原本（名前は tasks/ からのパス）
- * CLAUDE.md（Claude Code が読む）と AGENTS.md（ほかの多くの AI ツールが読む）は、同じ原本（AI_GUIDE.md）から作る
- * skill は `.claude/skills/<名前>/SKILL.md`（Claude Code と Cursor が読む）。RULES.md と一緒に更新する（withRuleBundle）
- */
-export const RULE_FILES: ReadonlyArray<{ name: string; content: string }> = [
-  { name: 'RULES.md', content: bundledRules },
-  { name: 'TEMPLATE.md', content: bundledTemplate },
-  { name: 'NOTE_TEMPLATE.md', content: bundledNoteTemplate },
-  { name: 'CLAUDE.md', content: bundledAiGuide },
-  { name: 'AGENTS.md', content: bundledAiGuide },
-  ...SKILL_NAMES.map((name) => ({ name: skillPath(name), content: BUNDLED_SKILLS[name] }))
-]
-
-/** テンプレートを置くフォルダ（tasks/ の中）と、その中の種類ごとのフォルダ */
-export const TEMPLATES_DIR = 'templates'
-const TEMPLATE_SUBDIRS: Record<TemplateKind, string> = { ticket: 'tickets', note: 'notes' }
-
-/**
- * アプリが置くテンプレートの見本（tasks/ からのパス）。ないときだけ置き、すでにあるファイルには触れない
- * 手で直しても「原本と違う」にはしない（自分の使い方に合わせて直してもらうものなので）
- */
-export const SAMPLE_TEMPLATES: ReadonlyArray<{ name: string; content: string }> = [
-  { name: `${TEMPLATES_DIR}/notes/議事メモ.md`, content: sampleMeeting },
-  { name: `${TEMPLATES_DIR}/notes/手順.md`, content: sampleHowto },
-  { name: `${TEMPLATES_DIR}/notes/参照.md`, content: sampleReference },
-  { name: `${TEMPLATES_DIR}/notes/解説.md`, content: sampleExplanation },
-  { name: `${TEMPLATES_DIR}/notes/入口.md`, content: sampleIndex }
-]
-
-/** テンプレートの名前（ファイル名から .md を除いたもの）として読むファイルか */
-function templateNameOf(fileName: string): string | null {
-  return isTicketFileName(fileName) ? fileName.slice(0, -'.md'.length) : null
 }
 
 /**
@@ -229,8 +157,18 @@ export interface FromNoteOptions {
 export interface TaskStoreOptions {
   /** ファイルを OS のごみ箱に移す（削除はこれでだけ行い、完全には消さない） */
   trash?: (path: string) => Promise<void>
+  /**
+   * このフォルダの ID（既定は個人のフォルダ）。読み込んだ Ticket・Note の key を作るのと、
+   * 時間割（個人のフォルダだけ）を付けるかを決めるのに使う。
+   * メソッドはフォルダの中のパス（Ticket.fileName）で受け取り、キーの分解と振り分けは FolderRegistry が行う
+   */
+  folderId?: FolderId
 }
 
+/**
+ * 1つの tasks/ フォルダのチケットとノートの読み込み・監視・保存・作成・移動・削除と、
+ * 分けた部品（src/main/store/）をまとめる役。部品の分け方は docs/architecture.md の「TaskStore の部品」
+ */
 export class TaskStore {
   private readonly root: string | null
   private readonly ticketsDir: string | null
@@ -240,6 +178,8 @@ export class TaskStore {
   private readonly notes = new Map<string, Note>()
   /** notes/ の下のフォルダ（`案件A/定例` の形。空のフォルダも含む） */
   private readonly noteFolders = new Set<string>()
+  /** notes/ の下の md 以外のファイル（キーはフォルダの中のパス `notes/案件A/見積書.pdf`）。中身は読まない */
+  private readonly noteFiles = new Map<string, NoteFile>()
   private watcher: FSWatcher | null = null
   private emitTimer: NodeJS.Timeout | null = null
   private folderStatus: FolderStatus = 'unset'
@@ -247,33 +187,52 @@ export class TaskStore {
   private readonly createdBySelf = new Map<string, string>()
   /** 繰り返しの次回分を作る処理を、1件ずつ順に行うための待ち行列 */
   private repeatQueue: Promise<unknown> = Promise.resolve()
-  /** tasks/TAGS.md のタグの色と、読めなかった理由、同期サービスの競合コピー */
-  private tagColors: TagColors = {}
-  private tagFileError: string | null = null
-  private readonly tagConflicts = new Set<string>()
-  /** タグの色の書き込みを、1件ずつ順に行うための待ち行列 */
-  private tagQueue: Promise<unknown> = Promise.resolve()
   /** 起動時に見出しを付け足したファイルの数（画面で案内する） */
   private renamedOnStart = 0
-  private readonly daysDir: string | null
-  /** days/ のファイル（日付か 'routine'）と更新日時。中身は持たず、画面が開くときに読む */
-  private readonly days = new Map<string, number>()
-  /** 時間割の書き換えを、1件ずつ順に行うための待ち行列 */
-  private dayQueue: Promise<unknown> = Promise.resolve()
+  /** このフォルダの ID（読み込んだ Ticket・Note の key に使う） */
+  readonly folderId: FolderId
+  /** 時間割（days/）。個人のフォルダだけに付ける。フォルダが選ばれていない・チームのフォルダなら null */
+  readonly days: DayStore | null
+  /** タグの色（TAGS.md）。フォルダが選ばれていなければ null */
+  private readonly tags: TagColorStore | null
+  /** メンバーの一覧（MEMBERS.md）。フォルダが選ばれていなければ null */
+  private readonly members: MemberStore | null
+  /** ルールのファイルとテンプレート。フォルダが選ばれていなければ null */
+  private readonly rules: RuleFiles | null
+  /** 監視で拾った変更を渡す部品（タグの色・メンバーの一覧・時間割） */
+  private readonly parts: readonly WatchedPart[]
+  /** ファイルを OS のごみ箱に移す（TaskStoreOptions.trash） */
+  private readonly trash: ((path: string) => Promise<void>) | undefined
 
   constructor(
     private readonly tasksDir: string | null,
-    private readonly onChange: (state: AppState) => void,
-    private readonly options: TaskStoreOptions = {}
+    private readonly onChange: (state: FolderState) => void,
+    options: TaskStoreOptions = {}
   ) {
-    this.root = tasksDir ? resolve(tasksDir) : null
-    this.ticketsDir = tasksDir ? resolve(tasksDir, 'tickets') : null
-    this.archiveDir = tasksDir ? resolve(tasksDir, ARCHIVE_DIR) : null
-    this.notesDir = tasksDir ? resolve(tasksDir, NOTES_DIR) : null
-    this.daysDir = tasksDir ? resolve(tasksDir, DAYS_DIR) : null
+    const paths = tasksDir ? folderPaths(tasksDir) : null
+    this.root = paths?.root ?? null
+    this.ticketsDir = paths?.tickets ?? null
+    this.archiveDir = paths?.archive ?? null
+    this.notesDir = paths?.notes ?? null
+    this.folderId = options.folderId ?? PERSONAL_FOLDER
+    this.trash = options.trash
+
+    const host: PartHost = {
+      isReady: () => this.folderStatus === 'ready',
+      scheduleEmit: () => this.scheduleEmit()
+    }
+    this.tags = paths ? new TagColorStore(paths.root, host) : null
+    this.members = paths ? new MemberStore(paths.root) : null
+    this.days = paths && this.folderId === PERSONAL_FOLDER ? new DayStore(paths.days, host) : null
+    this.rules = paths
+      ? new RuleFiles(paths, { isReady: host.isReady, trash: options.trash })
+      : null
+    this.parts = [this.tags, this.members, this.days].filter(
+      (p): p is TagColorStore | MemberStore | DayStore => p !== null
+    )
   }
 
-  getState(): AppState {
+  getState(): FolderState {
     const tickets = [...this.tickets.values()].sort((a, b) => a.fileName.localeCompare(b.fileName))
     const notes = [...this.notes.values()].sort((a, b) => a.fileName.localeCompare(b.fileName))
     return {
@@ -282,10 +241,14 @@ export class TaskStore {
       tickets,
       notes,
       noteFolders: [...this.noteFolders].sort((a, b) => a.localeCompare(b, 'ja')),
-      tagColors: { ...this.tagColors },
-      tagFile: { error: this.tagFileError, conflicts: [...this.tagConflicts].sort() },
+      noteFiles: [...this.noteFiles.values()].sort((a, b) => a.fileName.localeCompare(b.fileName)),
+      ...(this.tags?.snapshot() ?? { tagColors: {}, tagFile: { error: null, conflicts: [] } }),
+      ...(this.members?.snapshot() ?? {
+        members: null,
+        memberFile: { error: null, conflicts: [] }
+      }),
       renamedOnStart: this.renamedOnStart,
-      days: Object.fromEntries(this.days)
+      days: this.days?.snapshot() ?? {}
     }
   }
 
@@ -295,10 +258,16 @@ export class TaskStore {
     if (this.folderStatus !== 'ready' || !this.ticketsDir) return
 
     // 監視の準備ができてから全件を読む。逆の順だと、その間に起きた変更を取りこぼす
-    // tickets/・archive/ の直下と、notes/ の下（フォルダの中も）を監視する
+    // tickets/・archive/ の直下と、notes/ の下（フォルダの中も。md 以外のファイルも）と、部品が受け持つファイル（TAGS.md・MEMBERS.md・days/）を監視する
     // （archive/ と notes/ は後から作られることがあるので、tasks/ から監視し、ほかのフォルダは ignored で除く）
     const root = this.root!
-    const dirs = new Set([root, this.ticketsDir, this.archiveDir, this.notesDir, this.daysDir])
+    const dirs = new Set([
+      root,
+      this.ticketsDir,
+      this.archiveDir,
+      this.notesDir,
+      ...this.parts.flatMap((p) => p.watchedDirs)
+    ])
     this.watcher = watch(root, {
       ignoreInitial: true,
       // tasks/ → notes/ → フォルダ（MAX_NOTE_FOLDER_DEPTH 段）の中のファイルまで。
@@ -311,8 +280,8 @@ export class TaskStore {
         !dirs.has(resolve(path)) &&
         this.noteFolderOf(path) === null &&
         this.keyOf(path) === null &&
-        !this.isTagsPath(path) &&
-        this.dayNameOf(path) === null
+        this.noteFileOf(path) === null &&
+        this.partOf(path) === null
     })
     this.watcher
       .on('add', (path) => void this.loadAny(path).then(() => this.scheduleEmit()))
@@ -320,17 +289,23 @@ export class TaskStore {
       .on('unlink', (path) => {
         const key = this.keyOf(path)
         if (key) this.forget(key)
-        const day = this.dayNameOf(path)
-        if (day) this.days.delete(day)
-        const done = this.isTagsPath(path) ? this.loadTags() : Promise.resolve()
+        const file = this.noteFileOf(path)
+        if (file) this.noteFiles.delete(file)
+        const part = this.partOf(path)
+        const done = part ? part.removed(path) : Promise.resolve()
         void done.then(() => this.scheduleEmit())
       })
       .on('addDir', (path) => {
         const folder = this.noteFolderOf(path)
-        if (folder) {
-          this.noteFolders.add(folder)
-          this.scheduleEmit()
-        }
+        if (!folder) return
+        // リンクにしたフォルダ（とその中）は、起動のときの読み込み（readdir）と同じく木に出さない
+        void this.isInsideNotes(path)
+          .catch(() => false)
+          .then((inside) => {
+            if (!inside) return
+            this.noteFolders.add(folder)
+            this.scheduleEmit()
+          })
       })
       .on('unlinkDir', (path) => {
         const folder = this.noteFolderOf(path)
@@ -342,6 +317,11 @@ export class TaskStore {
         for (const note of [...this.notes.values()]) {
           if (note.folder === folder || note.folder.startsWith(`${folder}/`)) {
             this.forget(note.fileName)
+          }
+        }
+        for (const file of [...this.noteFiles.values()]) {
+          if (file.folder === folder || file.folder.startsWith(`${folder}/`)) {
+            this.noteFiles.delete(file.fileName)
           }
         }
         this.scheduleEmit()
@@ -359,161 +339,15 @@ export class TaskStore {
       )
     }
     if (this.notesDir && existsSync(this.notesDir)) await this.loadNotesIn(this.notesDir)
-    await this.loadTags()
-    if (this.daysDir && existsSync(this.daysDir)) {
-      const entries = await readdir(this.daysDir, { withFileTypes: true })
-      await Promise.all(
-        entries.filter((e) => e.isFile()).map((e) => this.loadDay(join(this.daysDir!, e.name)))
-      )
-    }
+    for (const part of this.parts) await part.loadAll()
   }
 
-  /** days/ の直下の日のファイル（`2026-11-24.md`）なら日付、routine.md なら 'routine'。そうでなければ null */
-  private dayNameOf(path: string): string | null {
-    if (!this.daysDir) return null
-    const full = resolve(path)
-    if (dirname(full) !== this.daysDir) return null
-    const name = basename(full)
-    if (name === ROUTINE_FILE) return 'routine'
-    return dateOfDayFile(name)
+  /** そのファイルを受け持つ部品（TAGS.md・MEMBERS.md・days/ のファイル）。チケット・ノートなどなら null */
+  private partOf(path: string): WatchedPart | null {
+    return this.parts.find((p) => p.owns(path)) ?? null
   }
 
-  /** 日のファイルの更新日時を覚え直す（中身は画面が開くときに読む） */
-  private async loadDay(path: string): Promise<void> {
-    const day = this.dayNameOf(path)
-    if (!day) return
-    try {
-      this.days.set(day, (await stat(path)).mtimeMs)
-    } catch (error) {
-      if (!isErrno(error, 'ENOENT')) throw error
-      this.days.delete(day)
-    }
-  }
-
-  private dayPath(day: string): string {
-    if (!this.daysDir || (day !== 'routine' && !isValidDate(day))) {
-      throw new Error(`時間割の日付が正しくありません：${day}`)
-    }
-    return join(this.daysDir, day === 'routine' ? ROUTINE_FILE : `${day}.md`)
-  }
-
-  private async readOptional(path: string): Promise<string | null> {
-    try {
-      return await readFile(path, 'utf8')
-    } catch (error) {
-      if (isErrno(error, 'ENOENT')) return null
-      throw error
-    }
-  }
-
-  /**
-   * その日の時間割（days/YYYY-MM-DD.md）といつもの予定（days/routine.md）の中身を読む。ないものは null
-   */
-  async readDay(date: string): Promise<{ text: string | null; routine: string | null }> {
-    const [text, routine] = await Promise.all([
-      this.readOptional(this.dayPath(date)),
-      this.readOptional(this.dayPath('routine'))
-    ])
-    return { text, routine }
-  }
-
-  /** 作業する時間（days/routine.md の frontmatter の work）。ない・読めないときは 9:00〜18:00 */
-  async readWorkHours(): Promise<WorkHours> {
-    if (!this.daysDir) return DEFAULT_WORK_HOURS
-    return routineWorkHours(await this.readOptional(this.dayPath('routine'))) ?? DEFAULT_WORK_HOURS
-  }
-
-  /**
-   * 作業する時間を days/routine.md の frontmatter の work に書く（その行だけを書き換える。なければ作る）。
-   * 時間割の書き換えと同じ待ち行列で1件ずつ行う
-   */
-  saveWorkHours(hours: WorkHours): Promise<void> {
-    const run = this.dayQueue.then(() => this.saveWorkHoursNow(hours))
-    this.dayQueue = run.catch(() => undefined)
-    return run
-  }
-
-  private async saveWorkHoursNow(hours: WorkHours): Promise<void> {
-    if (this.folderStatus !== 'ready' || !this.daysDir) {
-      throw new Error('tasks フォルダが使える状態ではありません')
-    }
-    const path = this.dayPath('routine')
-    const current = await this.readOptional(path)
-    const next = setRoutineWorkHours(current, hours)
-    if (current === null) {
-      await mkdir(this.daysDir, { recursive: true })
-      // 同期などで現れていたら上書きせず、読み直して書き換える
-      try {
-        await writeFile(path, next, { flag: 'wx' })
-      } catch (error) {
-        if (!isErrno(error, 'EEXIST')) throw error
-        const appeared = await this.readOptional(path)
-        await writeFile(path, setRoutineWorkHours(appeared, hours))
-      }
-    } else if (next !== current) {
-      await writeFile(path, next)
-    }
-    await this.loadDay(path)
-    this.scheduleEmit()
-  }
-
-  /**
-   * その日の時間割を書き換える。ファイルの今の中身が base（画面が最後に読んだ中身。なかったなら null）と
-   * 同じときだけ書く。ファイルがなければ作り、今日か先の日ならいつもの予定（routine.md）の当たる行を写す
-   * @param today 今日（YYYY-MM-DD。いつもの予定を写すかを決める）
-   */
-  updateDay(date: string, base: string | null, edit: DayEdit, today: string): Promise<SaveResult> {
-    const run = this.dayQueue.then(() => this.updateDayNow(date, base, edit, today))
-    this.dayQueue = run.catch(() => undefined)
-    return run
-  }
-
-  private async updateDayNow(
-    date: string,
-    base: string | null,
-    edit: DayEdit,
-    today: string
-  ): Promise<SaveResult> {
-    if (this.folderStatus !== 'ready' || !this.daysDir) {
-      throw new Error('tasks フォルダが使える状態ではありません')
-    }
-    if (!isValidDate(date)) throw new Error(`時間割の日付が正しくありません：${date}`)
-    const invalid = dayEditError(edit)
-    if (invalid) throw new Error(invalid)
-    const path = this.dayPath(date)
-    const current = await this.readOptional(path)
-    if (current !== base) return { status: 'conflict', text: current ?? '' }
-
-    let text = current
-    if (text === null) {
-      const routine = date >= today ? await this.readOptional(this.dayPath('routine')) : null
-      const lines = routine
-        ? routineFor(parseRoutine(routine), date).map((r) => entryLine(r.start, r.end, r.content))
-        : []
-      text = newDayText(date, lines)
-    }
-    const next = applyDayEdit(text, edit)
-    if (next === null) return { status: 'conflict', text: current ?? '' }
-    // 中身が変わらない（ファイルがあるときの touch など）なら書かない（更新日時も変えない）
-    if (next === current) return { status: 'saved', text: next }
-    if (current === null) {
-      await mkdir(this.daysDir, { recursive: true })
-      // 同じ日のファイルが同期などで現れていたら上書きしない
-      try {
-        await writeFile(path, next, { flag: 'wx' })
-      } catch (error) {
-        if (!isErrno(error, 'EEXIST')) throw error
-        return { status: 'conflict', text: (await this.readOptional(path)) ?? '' }
-      }
-    } else {
-      await writeFile(path, next)
-    }
-    await this.loadDay(path)
-    this.scheduleEmit()
-    return { status: 'saved', text: next }
-  }
-
-  /** notes/ の中のフォルダを1つ読み、その下のフォルダもたどる（隠しフォルダは除く） */
+  /** notes/ の中のフォルダを1つ読み、その下のフォルダもたどる（隠しフォルダは除く）。md 以外のファイルは大きさと更新日時だけ */
   private async loadNotesIn(dir: string): Promise<void> {
     const entries = await readdir(dir, { withFileTypes: true })
     await Promise.all(
@@ -521,6 +355,8 @@ export class TaskStore {
         const path = join(dir, e.name)
         if (e.isFile() && isTicketFileName(e.name)) {
           await this.load(path)
+        } else if (e.isFile() && isListedNoteFileName(e.name)) {
+          await this.loadNoteFile(path)
         } else if (e.isDirectory()) {
           const folder = this.noteFolderOf(path)
           if (folder === null) return
@@ -545,46 +381,22 @@ export class TaskStore {
       : null
   }
 
-  /**
-   * チケット・ノート・アーカイブを、タイトルと本文から探す
-   * 本文は持ち続けず、探すたびにファイルを読む（ファイルだけがデータ）
-   * @returns 当たったもの（タイトルに当たったもの→最近更新したものの順、最大 MAX_SEARCH_HITS 件）
-   */
-  async search(query: string, options: SearchOptions): Promise<SearchHit[]> {
-    const terms = splitTerms(query)
-    if (terms.length === 0) return []
-    const entries = [...this.tickets.values(), ...this.notes.values()]
-    const hits = await Promise.all(
-      entries.map(async (e) => {
-        try {
-          const text = await readFile(this.ticketPath(e.fileName), 'utf8')
-          return searchFile(e, text, terms, options)
-        } catch {
-          // 同期中で読めない・消えたなど。次に探すときにまた読む
-          return null
-        }
-      })
-    )
-    return hits
-      .filter((h): h is SearchHit => h !== null)
-      .sort(compareHits)
-      .slice(0, MAX_SEARCH_HITS)
+  // ---- 検索・点検・被リンク・ずれたリンクを直す（store/fileQuery.ts に、このフォルダの一覧を渡す） ----
+
+  /** チケット・ノート・アーカイブ（検索と点検の対象） */
+  private files(): QueryFile[] {
+    return [...this.tickets.values(), ...this.notes.values()]
   }
 
-  /** チケット・ノート・アーカイブの中身を読む（検索と同じく、呼ばれるたびに読む）。読めないファイルは飛ばす */
-  private async readEntries(): Promise<LintEntry[]> {
-    const files = [...this.tickets.values(), ...this.notes.values()]
-    const entries = await Promise.all(
-      files.map(async (file) => {
-        try {
-          return { file, text: await readFile(this.ticketPath(file.fileName), 'utf8') }
-        } catch {
-          // 同期中で読めない・消えたなど。次に呼ばれたときにまた読む
-          return null
-        }
-      })
-    )
-    return entries.filter((e): e is LintEntry => e !== null)
+  /** 一覧にあるファイルの中身を読む（検索と点検は、呼ばれるたびに読む） */
+  private readonly readText: ReadFileText = (file) =>
+    readFile(this.ticketPath(file.fileName), 'utf8')
+
+  /**
+   * チケット・ノート・アーカイブを、タイトルと本文から探す（store/fileQuery.ts の searchFiles）
+   */
+  search(query: string, options: SearchOptions): Promise<SearchHit[]> {
+    return searchFiles(this.files(), this.readText, query, options)
   }
 
   /**
@@ -593,40 +405,47 @@ export class TaskStore {
    */
   async lint(today = formatDate(new Date())): Promise<LintItem[]> {
     if (this.folderStatus !== 'ready') return []
-    return lintFiles(await this.readEntries(), today)
+    // 資料の名前は、Windows と Mac では大文字・小文字を区別しない（isInsideNotes と同じ）
+    const noteFiles = noteFileIndex(
+      [...this.noteFiles.values()],
+      this.folderId,
+      process.platform !== 'linux'
+    )
+    return lintAll(this.files(), this.readText, today, noteFiles)
   }
 
   /** そのチケット・ノートへのリンク（本文の md のリンクと ID）があるファイル */
   async backlinks(key: string): Promise<Backlink[]> {
     if (this.folderStatus !== 'ready' || !this.has(key)) return []
-    return backlinksOf(key, await this.readEntries())
+    return backlinksTo(key, this.files(), this.readText)
+  }
+
+  /** そのチケット・ノートを指す ID（id とファイル名の先頭の ID）。一覧にないファイルなら空 */
+  idsOf(key: string): string[] {
+    const file = this.tickets.get(key) ?? this.notes.get(key)
+    return file ? idsOf(file) : []
+  }
+
+  /** 本文にその ID を書いているファイル（ほかのフォルダのチケット・ノートへの被リンク） */
+  async referencesTo(ids: readonly string[]): Promise<Backlink[]> {
+    if (this.folderStatus !== 'ready') return []
+    return referencesIn(ids, this.files(), this.readText)
   }
 
   /**
-   * ずれたリンク（点検で見つけたもの）を、リンク先の今のファイルへの相対パスに書き換える
-   * 人が「直す」を押したときだけ呼ぶ。そのリンク先のリンクのほかは1文字も変えない
+   * ずれたリンク（点検で見つけたもの）を、リンク先の今のファイルへの相対パスに書き換える（store/fileQuery.ts の fixLinkIn）
    * @param href ファイルに書いてあるリンク先
-   * @throws リンクやリンク先が見つからない・書き換えている間にファイルが変わったとき
    */
-  async fixLink(key: string, href: string): Promise<void> {
-    const id = idFromHref(href)
-    const target = id
-      ? [...this.tickets.values(), ...this.notes.values()].find(
-          (f) => f.id === id || f.fileId === id
-        )
-      : undefined
-    if (!target) throw new Error('リンク先のチケット・ノートが見つかりません')
-    const text = await this.readTicket(key)
-    if (text === null) throw new Error('リンクのあるファイルが見つかりません')
-    const fixed = replaceLinkDestination(text, href, relativeLinkPath(key, target.fileName))
-    if (fixed === null)
-      throw new Error('リンクが見つかりません（すでに直したか、書き換えられています）')
-    const result = await this.saveTicket(key, text, fixed)
-    if (result.status !== 'saved') {
-      throw new Error(
-        '直している間にファイルが変わったので、書き換えませんでした。もう一度点検してください'
-      )
-    }
+  fixLink(key: string, href: string): Promise<void> {
+    return fixLinkIn(
+      this.files(),
+      {
+        read: (path) => this.readTicket(path),
+        save: (path, base, next) => this.saveTicket(path, base, next)
+      },
+      key,
+      href
+    )
   }
 
   /**
@@ -634,14 +453,17 @@ export class TaskStore {
    * 同期サービスで名前の変更が重なると競合のもとになるので、次のものだけに限る
    * - tickets/ と notes/ の `ID.md`（archive/ は移したときの名前のまま。すでにタイトルがある名前や手で付けた名前は変えない）
    * - 見出しがあり、frontmatter が読めて id がファイル名と同じもの
-   * - 作成者（author）が自分か空のもの（他の人が作ったファイルには触れない）
+   * - 作成者（author）が自分か空のもの（他の人が作ったファイルには触れない）。ownOnly なら自分のものだけ
    * - 変える先に同じ名前のファイルがないもの
    * @param userName 自分の名前（設定）
+   * @param ownOnly 作成者が空のものは変えない（チームのフォルダ。メンバー全員の mokkan が同じファイルを変えに行かないように）
    * @returns 名前を変えた件数
    */
-  async renameUntitledFiles(userName: string): Promise<number> {
+  async renameUntitledFiles(userName: string, ownOnly = false): Promise<number> {
     if (this.folderStatus !== 'ready') return 0
     const me = userName.trim()
+    const mine = (author: string | null): boolean =>
+      ownOnly ? me !== '' && author === me : author === null || author === me
     const targets = [...this.tickets.values(), ...this.notes.values()].filter(
       (f) =>
         !('archived' in f && f.archived) &&
@@ -649,7 +471,7 @@ export class TaskStore {
         basename(f.fileName) === `${f.fileId}.md` &&
         f.parseError === null &&
         f.id === f.fileId &&
-        (f.author === null || f.author === me)
+        mine(f.author)
     )
     let count = 0
     for (const f of targets) {
@@ -677,74 +499,138 @@ export class TaskStore {
   }
 
   /**
-   * タグの色を tasks/TAGS.md に書く。変えたタグの行だけを書き換える（ファイルがなければ作る）
-   * 色を選んだその場で読んで書くので、画面が前に読んだ内容とは比べない（外部の変更はその時点の内容に足す）
-   * 続けて呼ばれても前の書き込みを消さないよう、1件ずつ順に行う
-   *
-   * 限界：読んでから書くまでのわずかな間に同期サービスなどで TAGS.md が変わると、その変更を上書きする。
-   * TAGS.md は同期フォルダで共有するので競合しやすいが、変えるのは1行だけで、読んでからすぐ書くことで間隔を短くしている
+   * タグの色を tasks/TAGS.md に書く（store/tagColorStore.ts）
    * @param hue 色相（0〜359）。null なら指定を外す
    */
-  setTagColor(tag: string, hue: number | null): Promise<void> {
-    const run = this.tagQueue.then(() => this.setTagColorNow(tag, hue))
-    this.tagQueue = run.catch(() => undefined)
-    return run
+  async setTagColor(tag: string, hue: number | null): Promise<void> {
+    if (!this.tags) throw new Error('tasks フォルダが使える状態ではありません')
+    return this.tags.setTagColor(tag, hue)
   }
 
-  private async setTagColorNow(tag: string, hue: number | null): Promise<void> {
-    if (this.folderStatus !== 'ready' || !this.root) {
-      throw new Error('tasks フォルダが使える状態ではありません')
-    }
-    const path = join(this.root, TAGS_FILE)
-    let current: string | null = null
-    try {
-      current = await readFile(path, 'utf8')
-    } catch (error) {
-      if (!isErrno(error, 'ENOENT')) throw error
-    }
-    const next = setTagColorText(current, tag, hue)
-    if (next === current) return
-    // ないときは、同じ名前のファイルがないときだけ作る（同期で現れたファイルを上書きしない）
-    await writeFile(path, next, current === null ? { flag: 'wx' } : {})
-    await this.loadTags()
-    this.scheduleEmit()
-  }
-
-  /** tasks/ 直下の TAGS.md か、その競合コピーか */
-  private isTagsPath(path: string): boolean {
-    const full = resolve(path)
-    if (!this.root || dirname(full) !== this.root) return false
-    const name = basename(full)
-    return name === TAGS_FILE || isTagsConflictFileName(name)
-  }
-
-  /** tickets/・archive/・notes/ のファイルか TAGS.md を読み直す */
+  /** 監視で変わったファイルを読み直す（部品が受け持つものは部品に渡す。notes/ の下の md 以外のファイルは大きさと更新日時だけ） */
   private async loadAny(path: string): Promise<void> {
-    if (this.isTagsPath(path)) await this.loadTags()
-    else if (this.dayNameOf(path)) await this.loadDay(path)
+    const part = this.partOf(path)
+    if (part) await part.changed(path)
+    else if (this.noteFileOf(path)) await this.loadNoteFile(path)
+    else if (await this.isInLinkedNoteFolder(path)) return
     else await this.load(path)
   }
 
-  /** TAGS.md のタグの色と、競合コピーを読み直す */
-  private async loadTags(): Promise<void> {
-    if (!this.root) return
-    try {
-      const { colors, error } = parseTagColors(await readFile(join(this.root, TAGS_FILE), 'utf8'))
-      this.tagColors = colors
-      this.tagFileError = error
-    } catch (error) {
-      this.tagColors = {}
-      this.tagFileError = isErrno(error, 'ENOENT')
-        ? null
-        : `${TAGS_FILE} を読めません：${(error as Error).message}`
+  /**
+   * notes/ の下の、シンボリックリンク・ジャンクションにしたフォルダの中のファイルか。
+   * 監視（chokidar）はリンクの中もたどるが、起動のときの読み込み（readdir）はたどらないので、そろえて読まない
+   * （消えたファイルは false にして、load に一覧から外させる）
+   */
+  private async isInLinkedNoteFolder(path: string): Promise<boolean> {
+    const dir = dirname(resolve(path))
+    if (!this.notesDir || (dir !== this.notesDir && this.noteFolderOf(dir) === null)) return false
+    return !(await this.isInsideNotes(path).catch(() => true))
+  }
+
+  // ---- notes/ の下の md 以外のファイル（名前・大きさ・更新日時だけ。中身は読まない・書き換えない） ----
+
+  /**
+   * notes/ の下の、ファイルの欄に出すファイルのパスなら、フォルダの中のパス（`notes/案件A/見積書.pdf`）を返す
+   * md・隠しファイル・一時ファイル・notes/ の外・隠しフォルダの中・MAX_NOTE_FOLDER_DEPTH 段より深いフォルダの中なら null
+   */
+  private noteFileOf(path: string): string | null {
+    if (!this.notesDir) return null
+    const full = resolve(path)
+    const name = basename(full)
+    if (!isListedNoteFileName(name)) return null
+    const dir = dirname(full)
+    if (dir === this.notesDir) return noteKey('', name)
+    const folder = this.noteFolderOf(dir)
+    return folder === null ? null : noteKey(folder, name)
+  }
+
+  /**
+   * notes/ の下のファイル・フォルダで、notes/ からの途中にシンボリックリンク・ジャンクションのフォルダがないか
+   * （chokidar はリンクにしたフォルダの中もたどり、lstat は最後の名前しか見ないので、realpath でつながりを確かめる）
+   * @throws ENOENT など（ファイルがない）
+   */
+  private async isInsideNotes(path: string): Promise<boolean> {
+    if (!this.notesDir) return false
+    const expected = join(await realpath(this.notesDir), relative(this.notesDir, resolve(path)))
+    const actual = await realpath(path)
+    // Windows と Mac は名前の大文字・小文字を区別せず、Mac は濁点などの文字の形（NFC と NFD）が変わることがあるので、そろえて比べる
+    const same = (p: string): string => {
+      const s = p.normalize('NFC')
+      return process.platform === 'linux' ? s : s.toLowerCase()
     }
-    this.tagConflicts.clear()
+    return same(actual) === same(expected)
+  }
+
+  /**
+   * md 以外のファイルの大きさと更新日時を読む。ふつうのファイルでなければ（シンボリックリンクなど）出さない。
+   * シンボリックリンク・ジャンクションにしたフォルダの中のファイルも出さない
+   * （リンクの先は notes/ の外のこともあり、「既定のアプリで開く」でそこを開かないようにする）
+   */
+  private async loadNoteFile(path: string): Promise<void> {
+    const fileName = this.noteFileOf(path)
+    if (!fileName) return
     try {
-      for (const e of await readdir(this.root, { withFileTypes: true })) {
-        if (e.isFile() && isTagsConflictFileName(e.name)) this.tagConflicts.add(e.name)
+      const stats = await lstat(path)
+      if (!stats.isFile() || !(await this.isInsideNotes(path))) {
+        this.noteFiles.delete(fileName)
+        return
       }
+      const { folder, name } = splitNoteKey(fileName)
+      this.noteFiles.set(fileName, {
+        fileName,
+        folderId: this.folderId,
+        key: fileKey(this.folderId, fileName),
+        folder,
+        name,
+        size: stats.size,
+        modified: stats.mtimeMs
+      })
     } catch (error) {
-      console.error('[mokkan] tasks フォルダを読めませんでした', error)
+      if (isErrno(error, 'ENOENT')) this.noteFiles.delete(fileName)
+      else console.error(`[mokkan] ${fileName} を読めませんでした`, error)
+    }
+  }
+
+  /**
+   * 一覧にある notes/ の下の md 以外のファイルの絶対パス（画面から任意のパスを渡されないようにする）
+   * 開く直前にもう一度、ふつうのファイルか（シンボリックリンクなどに置き換わっていないか、途中のフォルダがリンクになっていないか）を確かめる
+   * @throws 一覧にない・ふつうのファイルでない・リンクにしたフォルダの中にある
+   */
+  async noteFilePath(fileName: string): Promise<string> {
+    const file = this.noteFiles.get(fileName)
+    if (
+      !file ||
+      !this.notesDir ||
+      !isSafeNoteFolder(file.folder) ||
+      basename(file.name) !== file.name
+    ) {
+      throw new Error(`ファイルが見つかりません：${fileName}`)
+    }
+    const path = join(this.notesDir, ...(file.folder ? file.folder.split('/') : []), file.name)
+    const stats = await lstat(path).catch(() => null)
+    const inside = stats?.isFile() && (await this.isInsideNotes(path).catch(() => false))
+    if (!inside) throw new Error(`ファイルが見つかりません：${file.name}`)
+    return path
+  }
+
+  /**
+   * 一覧にある notes/ の下の md 以外のファイルの中身を読む（右の欄のプレビュー用。書き換えはしない）
+   * 開いてから大きさを確かめ、その大きさだけを読む（読んでいる間に大きくなっても、上限を超えて読まない）
+   * @param maxBytes これより大きいファイルは読まない
+   * @throws 一覧にない・ふつうのファイルでない・大きすぎる
+   */
+  async readNoteFile(fileName: string, maxBytes: number): Promise<Uint8Array> {
+    const handle = await open(await this.noteFilePath(fileName), 'r')
+    try {
+      const { size } = await handle.stat()
+      if (size > maxBytes) {
+        throw new Error(`大きいので読みません（${formatFileSize(size)}）：${basename(fileName)}`)
+      }
+      const buffer = new Uint8Array(size)
+      const { bytesRead } = await handle.read(buffer, 0, size, 0)
+      return bytesRead === size ? buffer : buffer.slice(0, bytesRead)
+    } finally {
+      await handle.close()
     }
   }
 
@@ -754,95 +640,46 @@ export class TaskStore {
     this.watcher = null
   }
 
+  // ---- ルールのファイルとテンプレート（store/ruleFiles.ts） ----
+
   /**
-   * tickets/ と notes/共通/ を作り、ルールのファイル（RULE_FILES）とテンプレートの見本（SAMPLE_TEMPLATES）が
-   * なければ原本を置く（既存のファイルには触れない）
+   * tickets/ と notes/共通/ を作り、ルールのファイルとテンプレートの見本がなければ原本を置く（既存のファイルには触れない）
    */
   async initFolder(): Promise<void> {
-    if (!this.tasksDir || !this.ticketsDir || !this.notesDir) {
-      throw new Error('tasks フォルダが選ばれていません')
-    }
-    await mkdir(this.ticketsDir, { recursive: true })
-    await mkdir(join(this.notesDir, COMMON_FOLDER), { recursive: true })
-    for (const { name, content } of [...RULE_FILES, ...SAMPLE_TEMPLATES]) {
-      const path = join(this.tasksDir, ...name.split('/'))
-      await mkdir(dirname(path), { recursive: true })
-      try {
-        await writeFile(path, content, { flag: 'wx' })
-      } catch (error) {
-        if (!isErrno(error, 'EEXIST')) throw error
-      }
-    }
+    return this.requireRules('tasks フォルダが選ばれていません').initFolder()
   }
 
-  /**
-   * ルールのファイルが、このアプリの原本と同じかを調べる
-   * テンプレートの見本は、あるかないかだけを調べる（あれば中身を問わず same）
-   */
+  /** ルールのファイルが、このアプリの原本と同じかを調べる */
   async checkRuleFiles(): Promise<RuleFileStatus[]> {
-    if (!this.tasksDir) throw new Error('tasks フォルダが選ばれていません')
-    const files = [
-      ...RULE_FILES.map((f) => ({ ...f, sample: false })),
-      ...SAMPLE_TEMPLATES.map((f) => ({ ...f, sample: true }))
-    ]
-    return Promise.all(
-      files.map(async ({ name, content, sample }): Promise<RuleFileStatus> => {
-        try {
-          const current = await readFile(join(this.tasksDir!, ...name.split('/')), 'utf8')
-          // 同期やエディタの設定で改行が CRLF になっただけのものは、同じとみなす
-          const same = sample || current.replace(/\r\n/g, '\n') === content
-          return { name, state: same ? 'same' : 'different', sample }
-        } catch (error) {
-          if (isErrno(error, 'ENOENT')) return { name, state: 'missing', sample }
-          throw error
-        }
-      })
-    )
+    return this.requireRules('tasks フォルダが選ばれていません').checkRuleFiles()
   }
 
   /**
-   * 指定したルールのファイルを原本にする。ないものは置き、違うものは今のファイルを OS のごみ箱に移してから置く
-   * テンプレートの見本は、ないときだけ置く。RULES.md か skill を選んだら、RULES.md と skill をすべて一緒に更新する
+   * 指定したルールのファイルを原本にする（違うものはごみ箱に移してから置く）
    * @param names RULE_FILES・SAMPLE_TEMPLATES の名前。それ以外は受け付けない
    */
   async updateRuleFiles(names: string[]): Promise<RuleFileStatus[]> {
-    if (this.folderStatus !== 'ready' || !this.tasksDir) {
-      throw new Error('tasks フォルダが使える状態ではありません')
-    }
-    const known = [...RULE_FILES, ...SAMPLE_TEMPLATES]
-    const expanded = withRuleBundle(
-      names,
-      known.map((f) => f.name)
-    )
-    const targets = expanded.map((name) => {
-      const file = known.find((f) => f.name === name)
-      if (!file) throw new Error(`ルールのファイルではありません：${name}`)
-      return file
-    })
-    const statuses = await this.checkRuleFiles()
-    for (const { name, content } of targets) {
-      const state = statuses.find((s) => s.name === name)?.state
-      if (state === 'same') continue
-      const path = join(this.tasksDir, ...name.split('/'))
-      await mkdir(dirname(path), { recursive: true })
-      if (state === 'different') {
-        const trash = this.options.trash
-        if (!trash) throw new Error('ごみ箱が使えないので差し替えられません')
-        await trash(path)
-      }
-      try {
-        await writeFile(path, content, { flag: 'wx' })
-      } catch (error) {
-        if (!isErrno(error, 'EEXIST')) throw error
-        // ごみ箱に移してから置くまでの間に、同期などで同じ名前のファイルが現れた
-        throw new Error(
-          `${name} を置けませんでした。同じ名前のファイルが外部で作られたので、もう一度確かめてください` +
-            (state === 'different' ? '（元のファイルはごみ箱にあります）' : ''),
-          { cause: error }
-        )
-      }
-    }
-    return this.checkRuleFiles()
+    return this.requireRules().updateRuleFiles(names)
+  }
+
+  /** tasks/templates/ のテンプレートの名前を読む（フォルダがなければ空） */
+  async listTemplates(): Promise<TemplateList> {
+    return this.rules ? this.rules.listTemplates() : { tickets: [], notes: [] }
+  }
+
+  private requireRules(message = 'tasks フォルダが使える状態ではありません'): RuleFiles {
+    if (!this.rules) throw new Error(message)
+    return this.rules
+  }
+
+  /** 新規作成に使うテンプレート（name が null なら既定。一覧にない名前は受け付けない） */
+  private readChosenTemplate(kind: TemplateKind, name: string | null): Promise<ChosenTemplate> {
+    return this.requireRules().chosenTemplate(kind, name)
+  }
+
+  /** チケットの既定のテンプレート（TEMPLATE.md。なければ同梱の原本） */
+  private ticketTemplate(): Promise<string> {
+    return this.requireRules().ticketTemplate()
   }
 
   /**
@@ -900,64 +737,6 @@ export class TaskStore {
     )
     this.createdBySelf.set(fileName, text)
     return fileName
-  }
-
-  /** tasks/templates/ のテンプレートの名前を読む（フォルダがなければ空） */
-  async listTemplates(): Promise<TemplateList> {
-    const [tickets, notes] = await Promise.all([
-      this.listTemplateNames('ticket'),
-      this.listTemplateNames('note')
-    ])
-    return { tickets, notes }
-  }
-
-  private async listTemplateNames(kind: TemplateKind): Promise<string[]> {
-    if (!this.root) return []
-    try {
-      const entries = await readdir(join(this.root, TEMPLATES_DIR, TEMPLATE_SUBDIRS[kind]), {
-        withFileTypes: true
-      })
-      return entries
-        .filter((e) => e.isFile())
-        .map((e) => templateNameOf(e.name))
-        .filter((n): n is string => n !== null)
-        .sort((a, b) => a.localeCompare(b, 'ja'))
-    } catch (error) {
-      if (isErrno(error, 'ENOENT')) return []
-      throw error
-    }
-  }
-
-  /**
-   * 新規作成に使うテンプレートを読み、id と created を入れる関数を返す
-   * 既定（TEMPLATE.md・NOTE_TEMPLATE.md）は `id:` `created:` の行がなければエラーにする（RULES.md の決まり）。
-   * tasks/templates/ のテンプレートは、行がなければ足す
-   * @param name tasks/templates/ のテンプレートの名前。null なら既定。一覧にない名前は受け付けない
-   */
-  private async readChosenTemplate(
-    kind: TemplateKind,
-    name: string | null
-  ): Promise<{ fill: (id: string, created: string) => string }> {
-    if (name === null) {
-      const template = kind === 'ticket' ? await this.readTemplate() : await this.readNoteTemplate()
-      const label = kind === 'ticket' ? 'TEMPLATE.md' : 'NOTE_TEMPLATE.md'
-      return { fill: (id, created) => fillTemplate(template, id, created, label) }
-    }
-    // 画面から来た名前でパスを作らないよう、フォルダにあるテンプレートの名前と同じものだけを使う
-    if (!(await this.listTemplateNames(kind)).includes(name)) {
-      throw new Error(`テンプレート「${name}」が見つかりません`)
-    }
-    const text = await readFile(
-      join(this.root!, TEMPLATES_DIR, TEMPLATE_SUBDIRS[kind], `${name}.md`),
-      'utf8'
-    )
-    if (!splitFrontmatter(text)) {
-      throw new Error(
-        `テンプレート「${name}」に frontmatter（先頭の --- で囲んだ部分）がありません`
-      )
-    }
-    const order = kind === 'note' ? NOTE_FIELD_ORDER : undefined
-    return { fill: (id, created) => setFields(text, { id, created }, order) }
   }
 
   /**
@@ -1034,15 +813,15 @@ export class TaskStore {
     title: string,
     author = '',
     options: FromNoteOptions = {}
-  ): Promise<FromNoteResult> {
+  ): Promise<FromNoteResult<PathRef>> {
     if (!isNoteKey(noteKey)) throw new Error(`ノートではありません：${noteKey}`)
     const current = await this.readTicket(noteKey)
     if (current === null) throw new Error('ノートが見つかりません')
     if (current !== noteBase) return { status: 'conflict', text: current }
-    const note = parseNote(noteKey, current)
+    const note = parseNote(noteKey, current, this.folderId)
     if (!note.id) throw new Error('ノートに id がありません')
 
-    const template = await this.readTemplate()
+    const template = await this.ticketTemplate()
     const project = projectTag(note.folder)
     const tags = project && !note.tags.includes(project) ? [...note.tags, project] : note.tags
     let ticketId = ''
@@ -1071,7 +850,7 @@ export class TaskStore {
     // チケットを作っている間にノートが外部で変わっていたら、上書きせずに知らせる（作ったチケットは残す）
     const link = `[${ticketId}](${markdownLinkDestination(relativeLinkPath(noteKey, fileName))})`
     const item = `${title} → ${link}`
-    const notWritten = (reason: string): FromNoteResult => ({
+    const notWritten = (reason: string): FromNoteResult<PathRef> => ({
       status: 'not-written-back',
       fileName,
       line: options.homeworkItem ? `- ${options.homeworkItem} → ${link}` : `- ${item}`,
@@ -1099,13 +878,17 @@ export class TaskStore {
    * 繰り返しがあれば次回分も作る（時間割の「完了」から使う。編集画面で完了にするときと同じ結果にする）
    * @returns 次回分を作った結果。すでに完了していれば何も変えない
    */
-  async completeTicket(fileName: string, today: string, author = ''): Promise<RepeatResult> {
+  async completeTicket(
+    fileName: string,
+    today: string,
+    author = ''
+  ): Promise<RepeatResult<PathRef>> {
     if (fileName.startsWith(ARCHIVE_PREFIX) || isNoteKey(fileName)) {
       throw new Error('アーカイブしたチケットとノートは完了にできません')
     }
     const current = await this.readTicket(fileName)
     if (current === null) throw new Error(`チケットが見つかりません：${fileName}`)
-    if (parseTicket(fileName, current).status !== 'done') {
+    if (parseTicket(fileName, current, this.folderId).status !== 'done') {
       const result = await this.saveTicket(
         fileName,
         current,
@@ -1126,24 +909,27 @@ export class TaskStore {
    * 完了を取り消しても、作った次回分は消さない。同じ次回分がすでにあれば作らない
    * @param author 作成者（設定の「自分の名前」）
    */
-  createNextRepeat(fileName: string, author = ''): Promise<RepeatResult> {
+  createNextRepeat(fileName: string, author = ''): Promise<RepeatResult<PathRef>> {
     // ほぼ同時に呼ばれても二重に作らないよう、「すでにあるか」の確認と作成を1件ずつ順に行う
     const run = this.repeatQueue.then(() => this.createNextRepeatNow(fileName, author))
     this.repeatQueue = run.catch(() => undefined)
     return run
   }
 
-  private async createNextRepeatNow(fileName: string, author: string): Promise<RepeatResult> {
+  private async createNextRepeatNow(
+    fileName: string,
+    author: string
+  ): Promise<RepeatResult<PathRef>> {
     const current = await this.readTicket(fileName)
     if (current === null) return { status: 'none' }
-    const ticket = parseTicket(fileName, current)
+    const ticket = parseTicket(fileName, current, this.folderId)
     if (ticket.status !== 'done') return { status: 'none' }
     const next = nextSchedule(ticket, validDate(ticket.done) ?? formatDate(new Date()))
     if (!next) return { status: 'none' }
     const existing = findExistingNext(ticket, next, [...this.tickets.values()])
     if (existing) return { status: 'exists', fileName: existing.fileName }
 
-    const template = await this.readTemplate()
+    const template = await this.ticketTemplate()
     const created = await this.writeNewFile('ticket', (id, today) =>
       buildNextTicket(template, id, today, ticket, next, author)
     )
@@ -1308,7 +1094,7 @@ export class TaskStore {
    * @returns ごみ箱に移した件数
    */
   async deleteTicket(key: string): Promise<number> {
-    const trash = this.options.trash
+    const trash = this.trash
     if (!trash) throw new Error('ごみ箱が使えないので削除できません')
     const keys = isNoteKey(key)
       ? [this.requireNote(key).fileName]
@@ -1448,37 +1234,20 @@ export class TaskStore {
     return 'ready'
   }
 
-  private async readTemplate(): Promise<string> {
-    return this.readTemplateFile('TEMPLATE.md', bundledTemplate)
-  }
-
-  private async readNoteTemplate(): Promise<string> {
-    return this.readTemplateFile('NOTE_TEMPLATE.md', bundledNoteTemplate)
-  }
-
-  /** フォルダのテンプレートを読む。なければ同梱の原本を使う */
-  private async readTemplateFile(name: string, bundled: string): Promise<string> {
-    try {
-      return await readFile(join(this.tasksDir!, name), 'utf8')
-    } catch (error) {
-      if (isErrno(error, 'ENOENT')) return bundled
-      throw error
-    }
-  }
-
   private async load(path: string): Promise<void> {
     const key = this.keyOf(path)
     if (!key) return
     try {
       const [text, stats] = await Promise.all([readFile(path, 'utf8'), stat(path)])
       if (isNoteKey(key)) {
-        this.notes.set(key, { ...parseNote(key, text), modified: stats.mtimeMs })
+        this.notes.set(key, { ...parseNote(key, text, this.folderId), modified: stats.mtimeMs })
         return
       }
       this.tickets.set(key, {
-        // ファイル名の ID はファイル名から読み、キーは archive/ の区別を含めて持つ
-        ...parseTicket(basename(path), text),
+        // ファイル名の ID はファイル名から読み、パスとキーは archive/ の区別を含めて持つ
+        ...parseTicket(basename(path), text, this.folderId),
         fileName: key,
+        key: fileKey(this.folderId, key),
         archived: key.startsWith(ARCHIVE_PREFIX),
         modified: stats.mtimeMs
       })

@@ -5,7 +5,7 @@
 //   2. 開発版を、その見本で CDP を開いて起動する（PowerShell）：
 //        $env:MOKKAN_TASKS_DIR = "<リポジトリ>\sandbox\screenshots"; $env:REMOTE_DEBUGGING_PORT = '9339'; npm run dev
 //   3. npm run screenshots
-// 開いているフォルダが sandbox/screenshots でなければ止める。画面はライトの配色・1280×800 で撮る。
+// 開いているフォルダが sandbox/screenshots でないとき・チームのフォルダが開いているときは止める。画面はライトの配色・1280×800 で撮る。
 // 撮る前に、フォルダの場所の文字を見本の場所に置き換え、設定の「自分の名前」は見本の名前にする（保存はしない）。
 // 撮り直すのは、版を上げるとき（画面が変わったものだけ入れ替える）
 
@@ -65,6 +65,15 @@ if (!tasksDir || !/[\\/]sandbox[\\/]screenshots[\\/]?$/.test(tasksDir)) {
     `開いているフォルダが sandbox/screenshots ではありません（${tasksDir}）。見本のデータで起動してください`
   )
 }
+// チームのフォルダが開いていると、その名前や中身が写るので止める（開発版の設定に足してあるときなど）
+const teamFolders = await run(
+  "return (await window.api.getState()).folders.filter((f) => f.kind !== 'personal').map((f) => f.label)"
+)
+if (teamFolders.length > 0) {
+  throw new Error(
+    `チームのフォルダが開いています（${teamFolders.join('・')}）。設定から外してから撮ってください`
+  )
+}
 
 await send('Emulation.setDeviceMetricsOverride', {
   width: WIDTH,
@@ -97,6 +106,9 @@ const RESET = `
 const view = (label) => `
   [...document.querySelectorAll('nav.views button')].find((b) => b.getAttribute('aria-label') === '${label}').click()
   await sleep(700)
+  // 前に撮ったときの点検の一覧が開いたままなら、ノートの一覧に戻す
+  const lintBack = [...document.querySelectorAll('.lint button')].find((b) => b.textContent.trim() === '一覧に戻る')
+  if (lintBack) { lintBack.click(); await sleep(400) }
 `
 const openListItem = (title) => `
   const item = [...document.querySelectorAll('.main li')].find((li) => li.textContent.includes(${JSON.stringify(title)}))
@@ -115,6 +127,8 @@ const SANITIZE = `
   }
   const name = document.querySelector('.dialog input[maxlength="100"], .dialog input[aria-label="自分の名前"]')
   if (name) name.value = ${JSON.stringify(SAMPLE_NAME)}
+  // 設定の「フォルダ」の表示名（既定はフォルダの名前。見本のフォルダの名前 screenshots が写らないように）
+  for (const label of document.querySelectorAll('.dialog .folder-label')) label.value = 'tasks'
 `
 
 const shots = [

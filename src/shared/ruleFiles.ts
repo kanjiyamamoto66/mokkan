@@ -47,6 +47,34 @@ export function withRuleBundle(names: readonly string[], all: readonly string[])
   return [...all.filter((n) => chosen.has(n)), ...names.filter((n) => !all.includes(n))]
 }
 
+/**
+ * 設定の画面で初めから選ぶルールのファイル（前の版のもの・ないもの）。
+ * まとまり（RULES.md と skill）のどれかを選んだら、原本と同じでないまとまりのほかのものも選ぶ
+ * （裏方はまとまりを一緒に更新するので、選んだ印と、原本と違うものを置き換える前の確認をそれに合わせる。
+ * 合わせないと、手で直したものや新しい版で更新したものが、確認なしに置き換わる）
+ */
+export function initialRuleChoice(
+  statuses: ReadonlyArray<{ name: string; state: string }>
+): string[] {
+  const picked = statuses
+    .filter((s) => s.state === 'older' || s.state === 'missing')
+    .map((s) => s.name)
+  if (!picked.some(isRuleBundle)) return picked
+  return statuses
+    .filter((s) => picked.includes(s.name) || (isRuleBundle(s.name) && s.state !== 'same'))
+    .map((s) => s.name)
+}
+
+/**
+ * 更新を勧めるルールのファイルがあるか（前の版のもの・ないもの）。版を上げたときの案内と、設定の画面の「更新あり」に使う
+ * 手で直したもの・新しい版で更新したもの（different）と、テンプレートの見本（ないときに置くだけで、版では変わらない）は数えない
+ */
+export function needsRuleUpdate(
+  statuses: ReadonlyArray<{ state: string; sample?: boolean }>
+): boolean {
+  return statuses.some((s) => !s.sample && (s.state === 'older' || s.state === 'missing'))
+}
+
 /** 設定の画面に出す名前。skill は `skill：名前` にする */
 export function ruleFileLabel(path: string): string {
   const skill = skillNameOf(path)

@@ -2,6 +2,8 @@
 // - 左にその日の候補のチケットを並べ、時間の欄へドラッグして置く
 // - 予定はドラッグで動かし、下の端で長さを変える（15分刻み）。空いている時間をダブルクリックして予定を足す
 // - 書き換えは裏方に「どの行をどう変えるか」を渡す（updateDay）。ファイルのほかの行は変えない
+// - 個人のフォルダのチケット・ノートは md のリンクで、チームのフォルダのチケットは `タイトル（ID）` で書く
+//   （フォルダをまたぐ md のリンクは書かない。アプリは ID で探して開き、完了にできる）
 
 import {
   useCallback,
@@ -13,6 +15,7 @@ import {
   type CSSProperties,
   type ReactNode
 } from 'react'
+import { PERSONAL_FOLDER, splitFileKey, type FileKey } from '../../../shared/folder'
 import type { Note } from '../../../shared/note'
 import type { TemplateList } from '../../../shared/api'
 import {
@@ -24,6 +27,7 @@ import {
   durationLabel,
   entryLine,
   formatTime,
+  idRefContent,
   isValidDate,
   layoutColumns,
   missingRoutine,
@@ -35,23 +39,37 @@ import {
   type DayEdit,
   type DayEntry
 } from '../../../shared/day'
-import { idFromHref, markdownLinkDestination, tasksPathOf } from '../../../shared/links'
+import {
+  findById,
+  idFromHref,
+  markdownLinkDestination,
+  splitHref,
+  tasksPathOf
+} from '../../../shared/links'
 import { addDays } from '../../../shared/schedule'
 import type { Ticket } from '../../../shared/ticket'
 import { WEEKDAY_LABELS } from '../../../shared/repeat'
 import { STATUS_LABELS } from '../labels'
+import type { FolderLooks } from '../folderStyle'
+import FolderBadge from './FolderBadge'
 
 interface Props {
   date: string
   today: string
   onDateChange: (date: string) => void
+  /** 開いているすべてのフォルダのチケット（予定の行から探す・「ほかのチケットを置く」で探す） */
   tickets: Ticket[]
+  /** 候補に出すチケット（個人のフォルダのものと、チームのフォルダで自分が担当のもの） */
+  candidateTickets: Ticket[]
+  /** 個人のフォルダのノート（予定の行から探す・議事メモ） */
   notes: Note[]
+  /** フォルダの表示名と色。フォルダが1つだけなら null（印を出さない） */
+  folderLooks: FolderLooks | null
   noteFolders: string[]
   /** days/ のファイルと更新日時（変わったら読み直す） */
   days: Record<string, number>
-  selected: string | null
-  onOpen: (fileName: string) => void
+  selected: FileKey | null
+  onOpen: (key: FileKey) => void
   onError: (message: string) => void
 }
 
@@ -141,29 +159,36 @@ function CandidateList({
   tickets,
   date,
   selected,
+  folderLooks,
   onOpen
 }: {
   tickets: Ticket[]
   date: string
-  selected: string | null
-  onOpen: (fileName: string) => void
+  selected: FileKey | null
+  folderLooks: FolderLooks | null
+  onOpen: (key: FileKey) => void
 }): React.JSX.Element | null {
   if (tickets.length === 0) return null
   return (
     <ul>
       {tickets.map((t) => (
         <li
-          key={t.fileName}
+          key={t.key}
           draggable
-          className={t.fileName === selected ? 'selected' : undefined}
+          className={t.key === selected ? 'selected' : undefined}
           onDragStart={(e) => {
-            e.dataTransfer.setData(TICKET_MIME, t.fileName)
+            e.dataTransfer.setData(TICKET_MIME, t.key)
             e.dataTransfer.effectAllowed = 'copy'
           }}
-          onClick={() => onOpen(t.fileName)}
+          onClick={() => onOpen(t.key)}
           title="ドラッグして時間の欄に置く・クリックで開く"
         >
-          <span className="timetable-candidate-title">{t.title || '（タイトルなし）'}</span>
+          <span className="timetable-candidate-title">
+            {t.folderId !== PERSONAL_FOLDER && (
+              <FolderBadge folder={t.folderId} looks={folderLooks} />
+            )}
+            {t.title || '（タイトルなし）'}
+          </span>
           <small>
             {t.estimate !== null ? durationLabel(t.estimate) : '所要時間なし'}
             {t.due && ` ／ 期限 ${t.due}`}
@@ -194,7 +219,9 @@ function TimetableView({
   today,
   onDateChange,
   tickets,
+  candidateTickets,
   notes,
+  folderLooks,
   noteFolders,
   days,
   selected,
@@ -290,36 +317,51 @@ function TimetableView({
     [text, date, today, routineText]
   )
 
-  const byId = useMemo(() => {
-    const map = new Map<string, Target>()
-    for (const t of tickets) if (t.id) map.set(t.id, { kind: 'ticket', ticket: t })
-    for (const n of notes) if (n.id) map.set(n.id, { kind: 'note', note: n })
-    return map
-  }, [tickets, notes])
-  /** tasks/ からのパス（`tickets/x.md` など）→ チケット・ノート */
+  /** ID で探すチケット・ノート（開いているすべてのフォルダ。同じ ID がいくつかあれば個人のフォルダのもの） */
+  const files = useMemo(
+    () => [
+      ...tickets.map((t) => ({
+        id: t.id,
+        folderId: t.folderId,
+        target: { kind: 'ticket', ticket: t } as Target
+      })),
+      ...notes.map((n) => ({
+        id: n.id,
+        folderId: n.folderId,
+        target: { kind: 'note', note: n } as Target
+      }))
+    ],
+    [tickets, notes]
+  )
+  /** tasks/ からのパス（`tickets/x.md` など）→ 個人のフォルダのチケット・ノート（md のリンクは個人のフォルダだけを指す） */
   const byPath = useMemo(() => {
     const map = new Map<string, Target>()
-    for (const t of tickets) map.set(tasksPathOf(t.fileName), { kind: 'ticket', ticket: t })
-    for (const n of notes) map.set(tasksPathOf(n.fileName), { kind: 'note', note: n })
+    for (const t of tickets) {
+      if (t.folderId === PERSONAL_FOLDER) {
+        map.set(tasksPathOf(t.fileName), { kind: 'ticket', ticket: t })
+      }
+    }
+    for (const n of notes) {
+      if (n.folderId === PERSONAL_FOLDER)
+        map.set(tasksPathOf(n.fileName), { kind: 'note', note: n })
+    }
     return map
   }, [tickets, notes])
   // リンク先のファイルがあればそれ、なければ（名前が変わった・archive/ に移ったなど）ID で探す。
-  // 同じ ID のファイルが2つある（同期の競合コピーなど）ときに、リンクしたほうを選ぶため
+  // 同じ ID のファイルが2つある（同期の競合コピーなど）ときに、リンクしたほうを選ぶため。
+  // チームのフォルダのチケットは、行の終わりの括弧の ID で探す
   const targetOf = useCallback(
     (entry: DayEntry): Target => {
+      const byId = (id: string): Target => findById(files, id, PERSONAL_FOLDER)?.target ?? null
+      if (entry.refId) return byId(entry.refId)
       if (!entry.href) return null
-      let path = entry.href.split(/[?#]/)[0]
-      try {
-        path = decodeURIComponent(path)
-      } catch {
-        // % の書き方が崩れていても、そのまま読む
-      }
+      const { path } = splitHref(entry.href)
       const exact = path.startsWith('../') ? byPath.get(path.slice(3)) : undefined
       if (exact) return exact
       const id = idFromHref(entry.href)
-      return id ? (byId.get(id) ?? null) : null
+      return id ? byId(id) : null
     },
-    [byId, byPath]
+    [files, byPath]
   )
 
   const entries = useMemo(() => content?.entries ?? [], [content])
@@ -327,15 +369,15 @@ function TimetableView({
     () =>
       new Set(
         entries.flatMap((e) => {
-          const id = e.href ? idFromHref(e.href) : null
+          const id = e.refId ?? (e.href ? idFromHref(e.href) : null)
           return id ? [id] : []
         })
       ),
     [entries]
   )
   const candidates = useMemo(
-    () => dayCandidates(tickets, date, placedIds),
-    [tickets, date, placedIds]
+    () => dayCandidates(candidateTickets, date, placedIds),
+    [candidateTickets, date, placedIds]
   )
   const others = useMemo(
     () => (query.trim() === '' ? [] : otherTickets(tickets, candidates, placedIds, query)),
@@ -443,8 +485,8 @@ function TimetableView({
       } else if (!d.moved && d.mode === 'move') {
         // 動かさずに離したら、リンク先を開く
         const target = targetOf(d.entry)
-        if (target?.kind === 'ticket') onOpen(target.ticket.fileName)
-        else if (target?.kind === 'note') onOpen(target.note.fileName)
+        if (target?.kind === 'ticket') onOpen(target.ticket.key)
+        else if (target?.kind === 'note') onOpen(target.note.key)
       }
     }
     window.addEventListener('pointermove', onMove)
@@ -457,18 +499,21 @@ function TimetableView({
 
   // ---- 候補をドラッグして置く ----
   const onDrop = (e: React.DragEvent): void => {
-    const fileName = e.dataTransfer.getData(TICKET_MIME)
-    const ticket = tickets.find((t) => t.fileName === fileName)
+    const key = e.dataTransfer.getData(TICKET_MIME)
+    const ticket = tickets.find((t) => t.key === key)
     if (!ticket) return
     e.preventDefault()
+    // 個人のフォルダのチケットは md のリンク、チームのフォルダのチケットは「タイトル（ID）」で書く
+    let content: string
+    if (ticket.folderId === PERSONAL_FOLDER) content = linkTo(ticket.fileName, ticket.title)
+    else if (ticket.id) content = idRefContent(ticket.title, ticket.id)
+    else {
+      onError('ID のないチームのチケットは、時間割に置けません（ファイルに id を書いてください）')
+      return
+    }
     const length = ticket.estimate ?? DEFAULT_TICKET_MINUTES
     const start = clampStart(snap(minuteAt(e.clientY)), length)
-    void edit({
-      kind: 'add',
-      start,
-      end: start + length,
-      content: linkTo(ticket.fileName, ticket.title)
-    })
+    void edit({ kind: 'add', start, end: start + length, content })
   }
 
   /** チケットを完了にする。押し間違えても状態が変わらないよう、確かめてから */
@@ -483,7 +528,7 @@ function TimetableView({
       return
     }
     try {
-      await window.api.completeTicket(ticket.fileName)
+      await window.api.completeTicket(ticket.key)
     } catch (e) {
       onError(`完了にできませんでした：${errorText(e)}`)
     }
@@ -494,7 +539,8 @@ function TimetableView({
    * チケットやノートへのリンクの予定は、チケットやノートが残るので、そのまま外す
    */
   const removeEntry = (entry: DayEntry, label: string): void => {
-    if (entry.href === null && !window.confirm(`「${label}」を時間割から外しますか？`)) return
+    const plain = entry.href === null && entry.refId === null
+    if (plain && !window.confirm(`「${label}」を時間割から外しますか？`)) return
     void edit({ kind: 'remove', line: entry.line, raw: entry.raw })
   }
 
@@ -607,6 +653,7 @@ function TimetableView({
             tickets={candidates.focus}
             date={date}
             selected={selected}
+            folderLooks={folderLooks}
             onOpen={onOpen}
           />
           {candidates.started.length > 0 && (
@@ -616,6 +663,7 @@ function TimetableView({
                 tickets={candidates.started}
                 date={date}
                 selected={selected}
+                folderLooks={folderLooks}
                 onOpen={onOpen}
               />
             </details>
@@ -636,6 +684,7 @@ function TimetableView({
             tickets={others.slice(0, MAX_OTHERS)}
             date={date}
             selected={selected}
+            folderLooks={folderLooks}
             onOpen={onOpen}
           />
           {others.length > MAX_OTHERS && (
@@ -759,19 +808,23 @@ function TimetableView({
                   : target?.kind === 'note'
                     ? target.note.title || '（タイトルなし）'
                     : (entry.label ?? entry.content)
-              const fileName =
+              const targetKey =
                 target?.kind === 'ticket'
-                  ? target.ticket.fileName
+                  ? target.ticket.key
                   : target?.kind === 'note'
-                    ? target.note.fileName
+                    ? target.note.key
                     : null
               const done = target?.kind === 'ticket' && target.ticket.status === 'done'
-              const plain = entry.href === null
+              const linked = entry.href !== null || entry.refId !== null
+              const plain = !linked
               const isEditing = editing === entry.line
               const labelContent = (
                 <>
+                  {target?.kind === 'ticket' && target.ticket.folderId !== PERSONAL_FOLDER && (
+                    <FolderBadge folder={target.ticket.folderId} looks={folderLooks} />
+                  )}
                   {label}
-                  {target === null && entry.href && ' （リンク先が見つかりません）'}
+                  {target === null && linked && ' （リンク先が見つかりません）'}
                   {target?.kind === 'ticket' &&
                     target.ticket.status &&
                     target.ticket.status !== 'todo' &&
@@ -783,9 +836,9 @@ function TimetableView({
                   key={entry.line}
                   className={[
                     'timetable-entry',
-                    target?.kind ?? (entry.href ? 'missing' : 'plain'),
+                    target?.kind ?? (linked ? 'missing' : 'plain'),
                     done ? 'done' : '',
-                    fileName && fileName === selected ? 'selected' : '',
+                    targetKey && targetKey === selected ? 'selected' : '',
                     drag?.entry.line === entry.line ? 'dragging' : '',
                     isEditing ? 'editing' : '',
                     sizeClass(start, end)
@@ -799,8 +852,8 @@ function TimetableView({
                   // キーボードでも予定に移れるようにする（移ると、予定のボタンが出る）。Enter でリンク先を開く
                   tabIndex={0}
                   onKeyDown={(e) => {
-                    if (e.key === 'Enter' && e.target === e.currentTarget && fileName)
-                      onOpen(fileName)
+                    if (e.key === 'Enter' && e.target === e.currentTarget && targetKey)
+                      onOpen(targetKey)
                   }}
                   onPointerDown={(e) => {
                     if (
@@ -950,8 +1003,9 @@ function TimetableView({
           date={date}
           noteFolders={noteFolders}
           onClose={() => setMeeting(null)}
-          onCreated={async (fileName, title) => {
+          onCreated={async (key, title) => {
             setMeeting(null)
+            const fileName = splitFileKey(key).path
             const ok = await edit({
               kind: 'update',
               line: meeting.line,
@@ -960,7 +1014,7 @@ function TimetableView({
               end: meeting.end,
               content: linkTo(fileName, title)
             })
-            onOpen(fileName)
+            onOpen(key)
             if (!ok) {
               onError(
                 `議事メモは作りましたが、時間割の行を書き換えられませんでした。行を「${entryLine(meeting.start, meeting.end, linkTo(fileName, title))}」に直してください。`
@@ -1074,7 +1128,7 @@ function MeetingNoteDialog({
   date: string
   noteFolders: string[]
   onClose: () => void
-  onCreated: (fileName: string, title: string) => Promise<void>
+  onCreated: (key: FileKey, title: string) => Promise<void>
 }): React.JSX.Element {
   const [templates, setTemplates] = useState<TemplateList | null>(null)
   const [template, setTemplate] = useState<string | null>(null)
@@ -1104,13 +1158,13 @@ function MeetingNoteDialog({
     setBusy(true)
     setError(null)
     try {
-      const { fileName } = await window.api.createNote({
+      const { key } = await window.api.createNote({
         template,
         folder,
         title: title.trim(),
         date
       })
-      await onCreated(fileName, title.trim())
+      await onCreated(key, title.trim())
     } catch (e) {
       setError(errorText(e))
       setBusy(false)

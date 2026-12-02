@@ -1,31 +1,15 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useMemo } from 'react'
 import {
   CalendarDays,
   ChartGantt,
   CircleHelp,
   Clock,
-  FolderInput,
   FolderOpen,
   List,
   NotebookText,
   Settings,
   type LucideIcon
 } from 'lucide-react'
-import type { AppState, Onboarding, TemplateKind, TemplateList } from '../../shared/api'
-import {
-  DEFAULT_FILTER,
-  DEFAULT_SORT,
-  collectAssignees,
-  collectTags,
-  findWarnings,
-  formatDate,
-  listTickets,
-  type ListFilter,
-  type ListSort
-} from '../../shared/ticket'
-import { listNotes, type NoteType } from '../../shared/note'
-import { calendarItems, ganttRows, groupingKey, type GanttGrouping } from '../../shared/schedule'
-import { tagKeys } from '../../shared/tagKey'
 import CalendarView from './components/CalendarView'
 import FilterBar from './components/FilterBar'
 import GanttView from './components/GanttView'
@@ -35,8 +19,8 @@ import SearchBox from './components/SearchBox'
 import SettingsDialog from './components/SettingsDialog'
 import ArchiveDialog from './components/ArchiveDialog'
 import TicketEditor from './components/TicketEditor'
-import { afterClose } from './editor/closing'
 import NoteList from './components/NoteList'
+import NoteFileView from './components/NoteFileView'
 import NoteLintPanel from './components/NoteLintPanel'
 import NoteFolderTree from './components/NoteFolderTree'
 import NewButton from './components/NewButton'
@@ -44,14 +28,22 @@ import TicketList from './components/TicketList'
 import WarningList from './components/WarningList'
 import PaneSplitter from './components/PaneSplitter'
 import HelpDialog from './components/HelpDialog'
-import type { HelpTopic } from '../../shared/help'
-import type { PaneView, PaneWidths } from '../../shared/paneWidth'
-import { isBackKey, isModKey } from './keys'
+import type { PaneView } from '../../shared/paneWidth'
+import { archiveFolders, myNames } from '../../shared/folders'
+import { splitFileKey } from '../../shared/folder'
+import { isNoteFileKey } from '../../shared/noteFile'
+import { useAppState } from './hooks/useAppState'
+import { useCreate } from './hooks/useCreate'
+import { useDialogs } from './hooks/useDialogs'
+import { useErrorMessage } from './hooks/useErrorMessage'
+import { useListData } from './hooks/useListData'
+import { useListPrefs } from './hooks/useListPrefs'
+import { isFiltering } from './hooks/listData'
+import { useRuleUpdates } from './hooks/useRuleUpdates'
+import { useSavedFilter } from './hooks/useSavedFilter'
+import { useSelection } from './hooks/useSelection'
 
 type View = PaneView
-
-/** 「← 戻る」で覚えておく数 */
-const MAX_HISTORY = 50
 
 const VIEWS: readonly View[] = ['list', 'calendar', 'gantt', 'timetable', 'notes']
 const VIEW_LABELS: Record<View, string> = {
@@ -71,405 +63,104 @@ const VIEW_ICONS: Record<View, LucideIcon> = {
   notes: NotebookText
 }
 
-/** 編集画面で開いているチケット */
-interface Selection {
-  fileName: string
-  /** このアプリで作ったばかりか（空のまま閉じたら削除する） */
-  isNew: boolean
-}
-
+/**
+ * 画面の全体。状態と操作は hooks/ のまとまりごとの hook が持ち（docs/architecture.md の「画面の hook」）、
+ * ここでは画面を組み立てる
+ */
 function App(): React.JSX.Element {
-  const [state, setState] = useState<AppState | null>(null)
-  const [selected, setSelected] = useState<Selection | null>(null)
-  const [filter, setFilter] = useState<ListFilter>(DEFAULT_FILTER)
-  const [sort, setSort] = useState<ListSort>(DEFAULT_SORT)
-  const [view, setView] = useState<View>('list')
-  const [grouping, setGrouping] = useState<GanttGrouping>('parent')
-  const [error, setError] = useState<string | null>(null)
-  /** 見出しを付けたことの案内を閉じたフォルダ（フォルダを変えた先で付けたら、また出す） */
-  const [renameNoticeClosedFor, setRenameNoticeClosedFor] = useState<string | null>(null)
-
-  useEffect(() => {
-    const unsubscribe = window.api.onStateChange(setState)
-    window.api.getState().then(setState)
-    return unsubscribe
-  }, [])
-
-  // 前回選んだ一覧の並び順（個人設定）を使う。読み込む前に選び直していたら、そちらを優先する
-  const sortChosen = useRef(false)
-  useEffect(() => {
-    window.api
-      .getListSort()
-      .then((saved) => {
-        if (saved && !sortChosen.current) setSort(saved)
-      })
-      .catch((e) => console.error('[mokkan] 並び順の設定を読めませんでした', e))
-  }, [])
-
-  // 時間割で見ている日（null なら今日）
-  const [timetableDate, setTimetableDate] = useState<string | null>(null)
-  const showError = useCallback((message: string) => setError(message), [])
-
-  // 画面ごとの編集画面の幅（個人設定）。境目をドラッグして変えたもの
-  const [paneWidths, setPaneWidths] = useState<PaneWidths>({})
-  useEffect(() => {
-    window.api
-      .getPaneWidths()
-      .then((saved) => setPaneWidths((now) => ({ ...saved, ...now })))
-      .catch((e) => console.error('[mokkan] 編集画面の幅の設定を読めませんでした', e))
-  }, [])
-  const resizeEditor = useCallback(
-    (width: number | null) =>
-      setPaneWidths((now) => {
-        const next = { ...now }
-        if (width === null) delete next[view]
-        else next[view] = width
-        return next
-      }),
-    [view]
-  )
-  const commitEditorWidth = useCallback(
-    (width: number | null) => {
-      resizeEditor(width)
-      window.api
-        .setPaneWidth(view, width)
-        .catch((e) => console.error('[mokkan] 編集画面の幅を保存できませんでした', e))
-    },
-    [view, resizeEditor]
-  )
-  const editorWidth = paneWidths[view] ?? null
-
-  // 自分の名前（個人設定）。担当者の絞り込みの「自分」に使う
-  const [userName, setUserName] = useState('')
-  const [settingsOpen, setSettingsOpen] = useState(false)
-  const [archiveOpen, setArchiveOpen] = useState(false)
-  /** 開いているヘルプのタブ。閉じていれば null */
-  const [helpTopic, setHelpTopic] = useState<HelpTopic | null>(null)
-  /** 初めての起動で、名前の設定の後に「はじめに」（AI の案内）を出すか */
-  const startGuidePending = useRef(false)
-  const showStartGuideIfPending = useCallback(() => {
-    if (!startGuidePending.current) return
-    startGuidePending.current = false
-    setHelpTopic('start')
-  }, [])
-  useEffect(() => {
-    window.api
-      .getUserName()
-      .then(setUserName)
-      .catch((e) => console.error('[mokkan] 自分の名前の設定を読めませんでした', e))
-  }, [])
-  // 初めての起動とバージョンアップのときに、設定ボタンへ案内する。フォルダを選んだ後に1回だけ確かめる
-  const [onboarding, setOnboarding] = useState<Onboarding | null>(null)
-  const onboardingChecked = useRef(false)
-  const folderReady = state?.folderStatus === 'ready'
-  useEffect(() => {
-    if (!folderReady || onboardingChecked.current) return
-    onboardingChecked.current = true
-    window.api
-      .getOnboarding()
-      .then((result) => {
-        // 初めての起動では、名前の設定（または帯を閉じた）後に「はじめに」を出す
-        if (result === 'first') startGuidePending.current = true
-        setOnboarding(result)
-      })
-      .catch((e) => console.error('[mokkan] 設定の案内を確かめられませんでした', e))
-  }, [folderReady])
-  /** 案内を閉じる（今の版を覚え、次からは出さない） */
-  const dismissOnboarding = useCallback(() => {
-    setOnboarding(null)
-    window.api
-      .dismissOnboarding()
-      .catch((e) => console.error('[mokkan] 設定の案内を閉じられませんでした', e))
-  }, [])
-  /** 案内の帯の「閉じる」。初めての起動なら、続けて「はじめに」を出す */
-  const closeOnboardingBanner = useCallback(() => {
-    dismissOnboarding()
-    showStartGuideIfPending()
-  }, [dismissOnboarding, showStartGuideIfPending])
-  const openSettings = useCallback(() => {
-    setSettingsOpen(true)
-    if (onboarding) dismissOnboarding()
-  }, [onboarding, dismissOnboarding])
-  const saveUserName = useCallback(async (name: string) => {
-    setUserName(await window.api.setUserName(name))
-  }, [])
-
-  const changeSort = useCallback((next: ListSort) => {
-    sortChosen.current = true
-    setSort(next)
-    window.api
-      .setListSort(next)
-      .catch((e) => console.error('[mokkan] 並び順の設定を保存できませんでした', e))
-  }, [])
-
-  /** 裏方の操作を呼び、失敗したら画面上部に理由を出す */
-  const run = useCallback(async (action: () => Promise<unknown>): Promise<void> => {
-    setError(null)
-    try {
-      await action()
-    } catch (e) {
-      setError(
-        (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-      )
-    }
-  }, [])
-
-  /** 「← 戻る」で戻る先（直前に開いていたチケットやノートのキー。新しいものが最後） */
-  const [history, setHistory] = useState<string[]>([])
-  const selectedRef = useRef<Selection | null>(null)
-  useEffect(() => {
-    selectedRef.current = selected
-  }, [selected])
-
-  /** 編集画面で開くものを切り替え、今開いているものを戻る先に積む */
-  const select = useCallback((next: Selection) => {
-    const cur = selectedRef.current
-    if (cur?.fileName === next.fileName) return
-    if (cur) {
-      setHistory((h) =>
-        [...h.filter((f) => f !== cur.fileName && f !== next.fileName), cur.fileName].slice(
-          -MAX_HISTORY
-        )
-      )
-    }
-    selectedRef.current = next
-    setSelected(next)
-  }, [])
-
-  /** ノートの画面の左の木で選んでいるフォルダ（空文字ならすべて）と、種類の絞り込み */
-  const [noteFolder, setNoteFolder] = useState('')
-  const [noteTypes, setNoteTypes] = useState<NoteType[]>([])
-  /** ノートの画面で、一覧の代わりに点検の結果を出しているか */
-  const [lintOpen, setLintOpen] = useState(false)
-
-  /** tasks/templates/ のテンプレートと、前回選んだもの（個人設定。null なら標準） */
-  const [templates, setTemplates] = useState<TemplateList>({ tickets: [], notes: [] })
-  const [choice, setChoice] = useState<Record<TemplateKind, string | null>>({
-    ticket: null,
-    note: null
-  })
-  const loadTemplates = useCallback(() => {
-    window.api
-      .listTemplates()
-      .then((list) => {
-        setTemplates(list)
-        // 前回選んだテンプレートがなくなっていたら、標準に戻す
-        setChoice((c) => ({
-          ticket: c.ticket && list.tickets.includes(c.ticket) ? c.ticket : null,
-          note: c.note && list.notes.includes(c.note) ? c.note : null
-        }))
-      })
-      .catch((e) => console.error('[mokkan] テンプレートを読めませんでした', e))
-  }, [])
-  useEffect(() => {
-    if (!folderReady) return
-    Promise.all([window.api.getTemplateChoice('ticket'), window.api.getTemplateChoice('note')])
-      .then(([ticket, note]) => setChoice({ ticket, note }))
-      .then(loadTemplates)
-      .catch((e) => console.error('[mokkan] テンプレートの設定を読めませんでした', e))
-  }, [folderReady, loadTemplates])
-  /** 選んだテンプレートを次からの既定にする */
-  const rememberChoice = useCallback((kind: TemplateKind, name: string | null) => {
-    setChoice((c) => ({ ...c, [kind]: name }))
-    window.api
-      .setTemplateChoice(kind, name)
-      .catch((e) => console.error('[mokkan] テンプレートの設定を保存できませんでした', e))
-  }, [])
-
-  const createTicket = useCallback(
-    (template: string | null) =>
-      run(async () => {
-        // 絞り込みでタグを1つだけ選んでいるときは、そのタグを初めの値にする
-        const { fileName } = await window.api.createTicket(
-          filter.tags.length === 1 ? filter.tags : [],
-          template
-        )
-        select({ fileName, isNew: true })
-      }),
-    [run, select, filter.tags]
-  )
-
-  const createNote = useCallback(
-    (template: string | null) =>
-      run(async () => {
-        // 左の木で選んでいるフォルダに作る（なくなっていたら notes/ の直下）
-        const folder = state?.noteFolders.includes(noteFolder) ? noteFolder : ''
-        const { fileName } = await window.api.createNote({ template, folder })
-        select({ fileName, isNew: true })
-      }),
-    [run, select, noteFolder, state]
-  )
-  /** 「＋ 新規」と Ctrl+N で作るもの。ノートの画面ではノート、ほかの画面ではチケット */
-  const newKind: TemplateKind = view === 'notes' ? 'note' : 'ticket'
-  const createWith = useCallback(
-    (template: string | null) => {
-      if (template !== choice[newKind]) rememberChoice(newKind, template)
-      return newKind === 'note' ? createNote(template) : createTicket(template)
-    },
-    [newKind, choice, rememberChoice, createNote, createTicket]
-  )
-  const createNew = useCallback(() => createWith(choice[newKind]), [createWith, choice, newKind])
-
-  const createNoteFolder = useCallback(
-    async (parent: string, name: string): Promise<string | null> => {
-      try {
-        setNoteFolder(await window.api.createNoteFolder(parent, name))
-        return null
-      } catch (e) {
-        return (e as Error).message.replace(/^Error invoking remote method '[^']+': (Error: )?/, '')
-      }
-    },
-    []
-  )
-
-  /** アーカイブ・戻すでファイルを移したら、開いているチケットを移した先に切り替える */
-  const applyMoved = useCallback((moved: Record<string, string>) => {
-    setSelected((cur) =>
-      cur && moved[cur.fileName] ? { fileName: moved[cur.fileName], isNew: false } : cur
-    )
-    setHistory((h) => h.map((f) => moved[f] ?? f))
-  }, [])
-
-  const archiveDoneBefore = useCallback(
-    async (cutoff: string) => applyMoved(await window.api.archiveDoneBefore(cutoff)),
-    [applyMoved]
-  )
-
-  const open = useCallback((fileName: string) => select({ fileName, isNew: false }), [select])
-
-  /** 検索の結果から開いたときに、本文で探して選ぶ語 */
-  const [jump, setJump] = useState<{ fileName: string; term: string; nonce: number } | null>(null)
-  const openFromSearch = useCallback(
-    (fileName: string, term: string) => {
-      setJump({ fileName, term, nonce: Date.now() })
-      select({ fileName, isNew: false })
-    },
-    [select]
-  )
-
-  const close = useCallback(() => {
-    selectedRef.current = null
-    setSelected(null)
-    setHistory([])
-  }, [])
-
-  // 別のチケットに切り替えたり閉じたりしたら、前のチケットの保存を待ち、空の新規チケットなら片付ける
-  const previous = useRef<Selection | null>(null)
-  useEffect(() => {
-    const prev = previous.current
-    previous.current = selected
-    if (prev && prev.fileName !== selected?.fileName) {
-      void afterClose(prev.fileName, prev.isNew).catch((e) => setError((e as Error).message))
-    }
-  }, [selected])
-
-  // 1操作で作れるよう、Ctrl+N（macは⌘N。Mac の ⌃N は次の行への移動なので受け取らない）で新規作成する
+  const state = useAppState()
+  const { error, setError, run } = useErrorMessage()
+  const prefs = useListPrefs()
+  const {
+    view,
+    setView,
+    filter,
+    setFilter,
+    sort,
+    changeSort,
+    setGrouping,
+    setNoteScope,
+    noteTypes,
+    setNoteTypes,
+    timetableDate,
+    setTimetableDate,
+    editorWidth,
+    resizeEditor,
+    commitEditorWidth
+  } = prefs
+  const data = useListData(state, prefs)
+  const {
+    today,
+    folders,
+    folderLooks,
+    tickets,
+    notes,
+    timetableTickets,
+    personalNotes,
+    noteFolders,
+    tagColors,
+    visible,
+    activeScope,
+    notesForTree,
+    visibleNotes,
+    noteFiles,
+    visibleNoteFiles,
+    hiddenNoteFiles,
+    tags,
+    assignees,
+    events,
+    ganttKeys,
+    ganttGrouping,
+    rows,
+    warnings,
+    titles
+  } = data
+  const folderIds = useMemo(() => folders.map((f) => f.id), [folders])
+  const { selected, select, open, openFromSearch, jump, close, applyMoved, goBack, backLabel } =
+    useSelection(data.titleOfKey, folderIds, setError)
   const ready = state?.folderStatus === 'ready'
-  useEffect(() => {
-    if (!ready) return
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (isModKey(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'n') {
-        e.preventDefault()
-        void createNew()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    return () => window.removeEventListener('keydown', onKeyDown)
-  }, [ready, createNew])
+  const dialogs = useDialogs(ready)
+  const { newKind, targetFolder, templates, choice, loadTemplates, createWith, createNoteFolder } =
+    useCreate({
+      prefs,
+      folders,
+      folderReady: ready,
+      run,
+      select
+    })
 
-  const tickets = useMemo(() => state?.tickets ?? [], [state])
-  const today = formatDate(new Date())
-  const visible = useMemo(
-    () => listTickets(tickets, filter, today, sort),
-    [tickets, filter, today, sort]
-  )
-  const notes = useMemo(() => state?.notes ?? [], [state])
-  const noteFolders = useMemo(() => state?.noteFolders ?? [], [state])
-  // 選んでいたフォルダがなくなったら（外部で消した・名前を変えたなど）、すべてを出す
-  const activeFolder = noteFolders.includes(noteFolder) ? noteFolder : ''
-  // 木の件数は、フォルダのほかの絞り込み（タグ・種類）をかけたもので数える
-  const notesForTree = useMemo(
+  // 「自分」の絞り込みは、全体の名前とチームのフォルダごとの名前をまとめて選ぶ
+  const ownNames = useMemo(() => myNames(dialogs.userName, folders), [dialogs.userName, folders])
+
+  // 絞り込みは個人設定に残し、起動したときに前回のものに戻す（今は使えないフォルダ・タグ・名前は外す）
+  const filterChoices = useMemo(
     () =>
-      view === 'notes' ? listNotes(notes, { tags: filter.tags, folder: '', types: noteTypes }) : [],
-    [view, notes, filter.tags, noteTypes]
+      ready
+        ? { folders: folders.map((f) => f.id), tags, names: [...assignees, ...ownNames] }
+        : null,
+    [ready, folders, tags, assignees, ownNames]
   )
-  const visibleNotes = useMemo(
-    () => listNotes(notesForTree, { tags: [], folder: activeFolder, types: [] }),
-    [notesForTree, activeFolder]
-  )
-  // タグの絞り込みは全画面で共通なので、ノートのタグも選べるようにする
-  const tags = useMemo(() => collectTags([...tickets, ...notes]), [tickets, notes])
-  const assignees = useMemo(() => collectAssignees(tickets), [tickets])
-  const events = useMemo(
-    () => (view === 'calendar' ? calendarItems(tickets, filter, today) : []),
-    [view, tickets, filter, today]
-  )
-  // ガントでキーの値ごとにまとめられるキー。ガントに出るのはチケットだけなので、ノートのタグは含めない
-  const ganttKeys = useMemo(() => tagKeys(tickets.flatMap((t) => t.tags)), [tickets])
-  // キーの値ごとにまとめていたキーのタグがなくなったら、タグごとに戻す
-  const ganttGrouping = useMemo(() => {
-    const key = groupingKey(grouping)
-    return key !== null && !ganttKeys.includes(key) ? 'tag' : grouping
-  }, [grouping, ganttKeys])
-  const rows = useMemo(
-    () => (view === 'gantt' ? ganttRows(tickets, filter, ganttGrouping, today) : []),
-    [view, tickets, filter, ganttGrouping, today]
-  )
-  const tagColors = useMemo(() => state?.tagColors ?? {}, [state])
-  const warnings = useMemo(() => {
-    const list = findWarnings(tickets, notes)
-    // TAGS.md（タグの色）は開いて直す画面がないので、ファイル名は文で出す
-    const tagFile = state?.tagFile
-    if (tagFile?.error) list.push({ kind: 'tags-file', message: tagFile.error, fileNames: [] })
-    if (tagFile && tagFile.conflicts.length > 0) {
-      list.push({
-        kind: 'tags-file',
-        message: `タグの色のファイルの競合コピーがあります（${tagFile.conflicts.join('・')}）。中身を TAGS.md にまとめてから消してください`,
-        fileNames: []
-      })
-    }
-    return list
-  }, [tickets, notes, state])
+  useSavedFilter(filter, setFilter, filterChoices)
 
-  // 戻る先。なくなったファイル（空のまま閉じて削除した新規など）は飛ばす
-  const titleOfKey = useMemo(
-    () => new Map([...tickets, ...notes].map((f) => [f.fileName, f.title] as const)),
-    [tickets, notes]
+  // 版を上げたときの「ルールのファイルが新しくなりました」に、どのフォルダかを添える（フォルダが2つ以上のとき）
+  const { updates: ruleUpdates } = useRuleUpdates(
+    folders,
+    ready && dialogs.onboarding === 'rules-updated' && folders.length > 1
   )
-  const backTarget =
-    [...history].reverse().find((f) => titleOfKey.has(f) && f !== selected?.fileName) ?? null
-  const goBack = useCallback(() => {
-    if (!backTarget) return
-    setHistory((h) => h.slice(0, h.lastIndexOf(backTarget)))
-    selectedRef.current = { fileName: backTarget, isNew: false }
-    setSelected({ fileName: backTarget, isNew: false })
-  }, [backTarget])
+  const ruleUpdateWhere =
+    ruleUpdates && ruleUpdates.length > 0
+      ? `（${ruleUpdates.map((id) => folders.find((f) => f.id === id)?.label ?? id).join('・')}）`
+      : ''
 
-  // Alt+←（Mac は ⌘[）とマウスの「戻る」ボタンでも戻る
-  useEffect(() => {
-    if (!backTarget) return
-    const onKeyDown = (e: KeyboardEvent): void => {
-      if (isBackKey(e)) {
-        e.preventDefault()
-        goBack()
-      }
-    }
-    const onMouseUp = (e: MouseEvent): void => {
-      if (e.button === 3) {
-        e.preventDefault()
-        goBack()
-      }
-    }
-    window.addEventListener('keydown', onKeyDown)
-    window.addEventListener('mouseup', onMouseUp)
-    return () => {
-      window.removeEventListener('keydown', onKeyDown)
-      window.removeEventListener('mouseup', onMouseUp)
-    }
-  }, [backTarget, goBack])
-  const titles = useMemo(
-    () => new Map(tickets.flatMap((t) => (t.id ? [[t.id, t.title] as const] : []))),
-    [tickets]
+  // まとめてアーカイブは、絞り込みで選んでいるフォルダだけ（選んでいなければ個人のフォルダだけ）
+  const archiveTargets = useMemo(
+    () => archiveFolders(filter.folders, folders),
+    [filter.folders, folders]
+  )
+  const archiveDoneBefore = useCallback(
+    async (cutoff: string) =>
+      applyMoved(await window.api.archiveDoneBefore(cutoff, archiveTargets)),
+    [applyMoved, archiveTargets]
   )
 
   if (!state) return <div className="loading">読み込み中…</div>
@@ -497,7 +188,7 @@ function App(): React.JSX.Element {
             })}
           </nav>
         )}
-        {ready && <SearchBox onOpen={openFromSearch} />}
+        {ready && <SearchBox folders={folders} folderLooks={folderLooks} onOpen={openFromSearch} />}
         <div className="folder" title={state.tasksDir ?? ''}>
           <span className="folder-path">{state.tasksDir ?? 'フォルダ未設定'}</span>
         </div>
@@ -513,18 +204,11 @@ function App(): React.JSX.Element {
           </button>
         )}
         <button
-          className="ghost with-icon shrink-2"
-          onClick={() => run(() => window.api.chooseFolder())}
-          title="フォルダを変える"
-          aria-label="フォルダを変える"
-        >
-          <FolderInput className="icon" aria-hidden="true" />
-          <span className="btn-label">フォルダを変える</span>
-        </button>
-        <button
-          className={onboarding ? 'ghost with-icon shrink-3 has-dot' : 'ghost with-icon shrink-3'}
-          onClick={openSettings}
-          title={onboarding ? '設定（確かめてほしいことがあります）' : '設定'}
+          className={
+            dialogs.onboarding ? 'ghost with-icon shrink-3 has-dot' : 'ghost with-icon shrink-3'
+          }
+          onClick={dialogs.openSettings}
+          title={dialogs.onboarding ? '設定（確かめてほしいことがあります）' : '設定'}
           aria-label="設定"
         >
           <Settings className="icon" aria-hidden="true" />
@@ -532,7 +216,7 @@ function App(): React.JSX.Element {
         </button>
         <button
           className="ghost with-icon help-button"
-          onClick={() => setHelpTopic(view)}
+          onClick={() => dialogs.setHelpTopic(view)}
           title="ヘルプ：この画面でできることと、手元の AI に頼めること"
           aria-label="ヘルプ"
         >
@@ -543,6 +227,7 @@ function App(): React.JSX.Element {
           disabled={!ready}
           choice={choice[newKind]}
           templates={newKind === 'note' ? templates.notes : templates.tickets}
+          target={folderLooks?.get(targetFolder) ?? null}
           onOpenMenu={loadTemplates}
           onCreate={(template) => void createWith(template)}
         />
@@ -557,30 +242,33 @@ function App(): React.JSX.Element {
         </div>
       )}
 
-      {ready && onboarding && (
+      {ready && dialogs.onboarding && (
         <div className="banner" role="status">
           <span>
-            {onboarding === 'first'
+            {dialogs.onboarding === 'first'
               ? 'はじめに、設定で自分の名前を入れてください（新しいチケットの作成者や、担当者の絞り込みの「自分」に使います）。'
-              : 'ルールのファイルが新しくなりました。設定で更新できます（更新しないと、AI が古い決まりで動きます）。'}
+              : `ルールのファイルが新しくなりました${ruleUpdateWhere}。設定で更新できます（更新しないと、AI が古い決まりで動きます）。`}
           </span>
           <span className="actions">
-            <button className="primary" onClick={openSettings}>
+            <button className="primary" onClick={dialogs.openSettings}>
               設定を開く
             </button>
-            <button className="ghost" onClick={closeOnboardingBanner}>
+            <button className="ghost" onClick={dialogs.closeOnboardingBanner}>
               閉じる
             </button>
           </span>
         </div>
       )}
 
-      {ready && state.renamedOnStart > 0 && renameNoticeClosedFor !== state.tasksDir && (
+      {ready && state.renamedOnStart > 0 && dialogs.renameNoticeClosedFor !== state.tasksDir && (
         <div className="banner" role="status">
           <span>
             {state.renamedOnStart} 件のファイル名に見出しを付けました（ID だけの名前だったもの）。
           </span>
-          <button className="ghost" onClick={() => setRenameNoticeClosedFor(state.tasksDir)}>
+          <button
+            className="ghost"
+            onClick={() => dialogs.setRenameNoticeClosedFor(state.tasksDir)}
+          >
             閉じる
           </button>
         </div>
@@ -602,10 +290,10 @@ function App(): React.JSX.Element {
         >
           {view === 'notes' && (
             <NoteFolderTree
-              folders={noteFolders}
+              folders={folders}
               notes={notesForTree}
-              selected={activeFolder}
-              onSelect={setNoteFolder}
+              selected={activeScope}
+              onSelect={setNoteScope}
               types={noteTypes}
               onTypesChange={setNoteTypes}
               onCreateFolder={createNoteFolder}
@@ -614,12 +302,13 @@ function App(): React.JSX.Element {
           <main className="main">
             <WarningList warnings={warnings} onOpen={open} />
             {/* 点検はすべてのノートを見るので、絞り込みは出さない。時間割はその日の予定なので出さない */}
-            {!(view === 'notes' && lintOpen) && view !== 'timetable' && (
+            {!(view === 'notes' && dialogs.lintOpen) && view !== 'timetable' && (
               <FilterBar
                 filter={filter}
+                folders={folders}
                 tags={tags}
                 assignees={assignees}
-                userName={userName}
+                myNames={ownNames}
                 showFutureStartOption={view === 'list'}
                 sort={view === 'list' ? sort : undefined}
                 onSortChange={changeSort}
@@ -630,7 +319,7 @@ function App(): React.JSX.Element {
                   view === 'notes' && (
                     <button
                       className="ghost"
-                      onClick={() => setLintOpen(true)}
+                      onClick={() => dialogs.setLintOpen(true)}
                       title="切れたリンク・見直していない知識・入口から外れた知識などを探します"
                     >
                       点検…
@@ -645,49 +334,56 @@ function App(): React.JSX.Element {
                   tickets={visible}
                   today={today}
                   titles={titles}
-                  selected={selected?.fileName ?? null}
+                  selected={selected?.key ?? null}
                   tagColors={tagColors}
+                  folderLooks={folderLooks}
                   onOpen={open}
                 />
                 <footer className="footer">
                   <span>
-                    {visible.length} 件を表示中（未完了{' '}
+                    {visible.length} 件を表示中{isFiltering(filter) ? '・絞り込み中' : ''}（未完了{' '}
                     {tickets.filter((t) => t.status !== 'done').length} 件 / 全{' '}
                     {tickets.filter((t) => !t.archived).length} 件
                     {tickets.some((t) => t.archived) &&
                       ` / アーカイブ ${tickets.filter((t) => t.archived).length} 件`}
                     ）
                   </span>
-                  <button className="ghost" onClick={() => setArchiveOpen(true)}>
+                  <button className="ghost" onClick={() => dialogs.setArchiveOpen(true)}>
                     まとめてアーカイブ…
                   </button>
                 </footer>
               </>
             )}
-            {view === 'notes' && lintOpen && (
+            {view === 'notes' && dialogs.lintOpen && (
               <NoteLintPanel
                 stamp={state}
+                folders={folders.filter((f) => f.status === 'ready')}
+                initialFolder={activeScope.folder}
                 onOpen={open}
-                onSelectFolder={(folder) => {
-                  setNoteFolder(folder)
-                  setLintOpen(false)
+                onSelectFolder={(scope) => {
+                  setNoteScope(scope)
+                  dialogs.setLintOpen(false)
                 }}
-                onClose={() => setLintOpen(false)}
+                onClose={() => dialogs.setLintOpen(false)}
               />
             )}
-            {view === 'notes' && !lintOpen && (
+            {view === 'notes' && !dialogs.lintOpen && (
               <>
                 <NoteList
                   notes={visibleNotes}
                   tickets={tickets}
-                  folder={activeFolder}
-                  selected={selected?.fileName ?? null}
+                  files={visibleNoteFiles}
+                  hiddenFiles={hiddenNoteFiles}
+                  scope={activeScope}
+                  folderLooks={folderLooks}
+                  selected={selected?.key ?? null}
                   tagColors={tagColors}
                   onOpen={open}
                 />
                 <footer className="footer">
                   <span>
-                    {visibleNotes.length} 件を表示中（全 {notes.length} 件）
+                    {visibleNotes.length} 件を表示中
+                    {isFiltering(filter, true) ? '・タグで絞り込み中' : ''}（全 {notes.length} 件）
                   </span>
                 </footer>
               </>
@@ -695,9 +391,10 @@ function App(): React.JSX.Element {
             {view === 'calendar' && (
               <CalendarView
                 items={events}
-                selected={selected?.fileName ?? null}
+                selected={selected?.key ?? null}
                 tagColors={tagColors}
                 tags={tags}
+                folderLooks={folderLooks}
                 onOpen={open}
               />
             )}
@@ -707,12 +404,14 @@ function App(): React.JSX.Element {
                 today={today}
                 onDateChange={(date) => setTimetableDate(date === today ? null : date)}
                 tickets={tickets}
-                notes={notes}
+                candidateTickets={timetableTickets}
+                notes={personalNotes}
+                folderLooks={folderLooks}
                 noteFolders={noteFolders}
                 days={state.days}
-                selected={selected?.fileName ?? null}
+                selected={selected?.key ?? null}
                 onOpen={open}
-                onError={showError}
+                onError={setError}
               />
             )}
             {view === 'gantt' && (
@@ -721,10 +420,11 @@ function App(): React.JSX.Element {
                 grouping={ganttGrouping}
                 groupKeys={ganttKeys}
                 today={today}
-                selected={selected?.fileName ?? null}
+                selected={selected?.key ?? null}
                 compact={selected !== null}
                 tagColors={tagColors}
                 tags={tags}
+                folderLooks={folderLooks}
                 onGroupingChange={setGrouping}
                 onOpen={open}
               />
@@ -737,27 +437,45 @@ function App(): React.JSX.Element {
               onCommit={commitEditorWidth}
             />
           )}
-          {selected && (
+          {/* notes/ の下の md 以外のファイルは、編集画面の代わりにファイルの欄を出す（中身は読まない） */}
+          {selected && isNoteFileKey(selected.key) && (
+            <NoteFileView
+              key={selected.key}
+              fileKey={selected.key}
+              file={noteFiles.find((f) => f.key === selected.key)}
+              folderLooks={folderLooks}
+              run={run}
+              onBack={goBack}
+              backLabel={backLabel}
+              onClose={close}
+            />
+          )}
+          {selected && !isNoteFileKey(selected.key) && (
             <TicketEditor
-              key={selected.fileName}
-              fileName={selected.fileName}
+              key={selected.key}
+              fileKey={selected.key}
               isNew={selected.isNew}
               tickets={tickets}
               notes={notes}
-              noteFolders={noteFolders}
+              noteFiles={noteFiles}
+              // ノートを移す先は、開いているファイルと同じ mokkan のフォルダの notes/ の中
+              noteFolders={
+                folders.find((f) => f.id === splitFileKey(selected.key).folder)?.noteFolders ?? []
+              }
+              // 担当者・作成者の候補は、開いているファイルのフォルダのメンバーの一覧（MEMBERS.md）
+              members={
+                folders.find((f) => f.id === splitFileKey(selected.key).folder)?.members ?? null
+              }
               tagColors={tagColors}
+              folderLooks={folderLooks}
               onOpen={open}
-              onShowTag={(tag) => {
-                // 入口のノートの「一覧で見る」：そのプロジェクトのタグの未完了のチケットを一覧に出す
-                // 入口に出したもの（projectOpenTickets）と同じになるよう、ほかの絞り込みは外し、着手日が先のものも出す
-                setFilter({ ...DEFAULT_FILTER, tags: [tag], showFutureStart: true })
-                setView('list')
-              }}
-              onBack={backTarget ? goBack : undefined}
-              backLabel={backTarget ? titleOfKey.get(backTarget) || '（タイトルなし）' : undefined}
+              // 入口のノートの「一覧で見る」：そのプロジェクトのタグの未完了のチケットを一覧に出す
+              onShowTag={prefs.showTagInList}
+              onBack={goBack}
+              backLabel={backLabel}
               onClose={close}
               onMoved={applyMoved}
-              jump={jump?.fileName === selected.fileName ? jump : undefined}
+              jump={jump}
             />
           )}
         </div>
@@ -769,32 +487,32 @@ function App(): React.JSX.Element {
         />
       )}
 
-      {archiveOpen && (
+      {dialogs.archiveOpen && (
         <ArchiveDialog
           tickets={tickets}
+          folders={folders}
+          targetFolders={archiveTargets}
           today={today}
           onArchive={archiveDoneBefore}
-          onClose={() => setArchiveOpen(false)}
+          onClose={() => dialogs.setArchiveOpen(false)}
         />
       )}
 
-      {helpTopic && (
+      {dialogs.helpTopic && (
         <HelpDialog
-          initial={helpTopic}
-          tasksDir={state.tasksDir}
-          onClose={() => setHelpTopic(null)}
+          initial={dialogs.helpTopic}
+          folders={folders}
+          onClose={() => dialogs.setHelpTopic(null)}
         />
       )}
 
-      {settingsOpen && (
+      {dialogs.settingsOpen && (
         <SettingsDialog
-          userName={userName}
+          userName={dialogs.userName}
           folderReady={ready}
-          onSave={saveUserName}
-          onClose={() => {
-            setSettingsOpen(false)
-            showStartGuideIfPending()
-          }}
+          folders={folders}
+          onSave={dialogs.saveUserName}
+          onClose={dialogs.closeSettings}
         />
       )}
     </div>

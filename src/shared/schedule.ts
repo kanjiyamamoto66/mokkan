@@ -9,6 +9,7 @@ import {
   type Ticket
 } from './ticket'
 import { valuesOfKey } from './tagKey'
+import type { FileKey } from './folder'
 
 const DATE_PATTERN = /^\d{4}-\d{2}-\d{2}$/
 
@@ -44,7 +45,8 @@ export function isOverdue(t: Ticket, today: string | null): boolean {
 // ---- カレンダー ----
 
 export interface CalendarItem {
-  fileName: string
+  /** チケットのキー（開くのに使う） */
+  key: FileKey
   title: string
   /** 最初の日（含む） */
   start: string
@@ -83,21 +85,21 @@ function assignCalendarOrder(
 ): CalendarItem[] {
   const heads = new Map<string, CalendarItem>()
   for (const item of items) {
-    const family = familyOf.get(item.fileName)!
+    const family = familyOf.get(item.key)!
     const head = heads.get(family)
     if (!head || compareCalendarDefault(item, head) < 0) heads.set(family, item)
   }
   const sorted = [...items].sort((a, b) => {
-    const fa = familyOf.get(a.fileName)!
-    const fb = familyOf.get(b.fileName)!
+    const fa = familyOf.get(a.key)!
+    const fb = familyOf.get(b.key)!
     if (fa !== fb) {
       const byHead = compareCalendarDefault(heads.get(fa)!, heads.get(fb)!)
       return byHead !== 0 ? byHead : fa.localeCompare(fb)
     }
-    return treeIndex.get(a.fileName)! - treeIndex.get(b.fileName)!
+    return treeIndex.get(a.key)! - treeIndex.get(b.key)!
   })
-  const order = new Map(sorted.map((item, i) => [item.fileName, i]))
-  return items.map((item) => ({ ...item, order: order.get(item.fileName)! }))
+  const order = new Map(sorted.map((item, i) => [item.key, i]))
+  return items.map((item) => ({ ...item, order: order.get(item.key)! }))
 }
 
 /**
@@ -106,10 +108,10 @@ function assignCalendarOrder(
  */
 function ancestors(t: Ticket, byId: Map<string, Ticket>): Ticket[] {
   const chain: Ticket[] = []
-  const seen = new Set<string>([t.fileName])
+  const seen = new Set<string>([t.key])
   let parent = t.parent ? byId.get(t.parent) : undefined
-  while (parent && !seen.has(parent.fileName)) {
-    seen.add(parent.fileName)
+  while (parent && !seen.has(parent.key)) {
+    seen.add(parent.key)
     chain.unshift(parent)
     parent = parent.parent ? byId.get(parent.parent) : undefined
   }
@@ -130,11 +132,11 @@ export function calendarItems(
   const treeIndex = new Map<string, number>()
   const { children, roots } = buildTree(tickets)
   const walk = (t: Ticket, root: string): void => {
-    familyOf.set(t.fileName, root)
-    treeIndex.set(t.fileName, treeIndex.size)
-    for (const c of [...(children.get(t.fileName) ?? [])].sort(compareForGantt)) walk(c, root)
+    familyOf.set(t.key, root)
+    treeIndex.set(t.key, treeIndex.size)
+    for (const c of [...(children.get(t.key) ?? [])].sort(compareForGantt)) walk(c, root)
   }
-  for (const r of [...roots].sort(compareForGantt)) walk(r, r.fileName)
+  for (const r of [...roots].sort(compareForGantt)) walk(r, r.key)
 
   const items = tickets
     .filter((t) => matchesFilter(t, filter))
@@ -144,7 +146,7 @@ export function calendarItems(
       const chain = ancestors(t, byId)
       return [
         {
-          fileName: t.fileName,
+          key: t.key,
           title: t.title,
           start: span.start,
           end: span.end,
@@ -185,10 +187,10 @@ export function groupingKey(grouping: GanttGrouping): string | null {
 }
 
 export interface GanttRow {
-  /** 行の識別子（タグでまとめると同じチケットが複数の行に出るので、ファイル名とは別に持つ） */
+  /** 行の識別子（タグでまとめると同じチケットが複数の行に出るので、チケットのキーとは別に持つ） */
   key: string
-  /** group の行は null */
-  fileName: string | null
+  /** チケットのキー（開くのに使う）。group の行は null */
+  fileKey: FileKey | null
   title: string
   parentKey: string | null
   /** 階層の深さ（一番上が 0） */
@@ -229,7 +231,7 @@ function compareForGantt(a: Ticket, b: Ticket): number {
   }
   const byPriority = effectivePriority(a) - effectivePriority(b)
   if (byPriority !== 0) return byPriority
-  return (a.id ?? a.fileName).localeCompare(b.id ?? b.fileName)
+  return (a.id ?? a.key).localeCompare(b.id ?? b.key)
 }
 
 function union(
@@ -259,25 +261,25 @@ function buildTree(tickets: Ticket[]): {
     let parent = t.parent ? (byId.get(t.parent) ?? null) : null
     if (parent) {
       // 親をたどって自分に戻ってきたら循環なので、親なしとして扱う
-      const seen = new Set<string>([t.fileName])
+      const seen = new Set<string>([t.key])
       let cur: Ticket | null = parent
-      while (cur && !seen.has(cur.fileName)) {
-        seen.add(cur.fileName)
+      while (cur && !seen.has(cur.key)) {
+        seen.add(cur.key)
         cur = cur.parent ? (byId.get(cur.parent) ?? null) : null
       }
-      if (cur && cur.fileName === t.fileName) parent = null
+      if (cur && cur.key === t.key) parent = null
     }
-    parentOf.set(t.fileName, parent)
+    parentOf.set(t.key, parent)
   }
 
   const children = new Map<string, Ticket[]>()
   const roots: Ticket[] = []
   for (const t of tickets) {
-    const parent = parentOf.get(t.fileName)
-    if (parent) children.set(parent.fileName, [...(children.get(parent.fileName) ?? []), t])
+    const parent = parentOf.get(t.key)
+    if (parent) children.set(parent.key, [...(children.get(parent.key) ?? []), t])
     else roots.push(t)
   }
-  return { byFile: new Map(tickets.map((t) => [t.fileName, t])), children, roots, parentOf }
+  return { byFile: new Map(tickets.map((t) => [t.key, t])), children, roots, parentOf }
 }
 
 function leafKind(t: Ticket): GanttKind {
@@ -292,32 +294,32 @@ function ganttByParent(tickets: Ticket[], filter: ListFilter, today: string | nu
   const { children, roots, parentOf } = buildTree(tickets)
 
   // 条件に合うチケットと、その祖先（文脈として薄く表示する）
-  const matched = new Set(tickets.filter((t) => matchesFilter(t, filter)).map((t) => t.fileName))
+  const matched = new Set(tickets.filter((t) => matchesFilter(t, filter)).map((t) => t.key))
   const visible = new Set(matched)
   for (const t of tickets) {
-    if (!matched.has(t.fileName)) continue
-    let parent = parentOf.get(t.fileName) ?? null
-    while (parent && !visible.has(parent.fileName)) {
-      visible.add(parent.fileName)
-      parent = parentOf.get(parent.fileName) ?? null
+    if (!matched.has(t.key)) continue
+    let parent = parentOf.get(t.key) ?? null
+    while (parent && !visible.has(parent.key)) {
+      visible.add(parent.key)
+      parent = parentOf.get(parent.key) ?? null
     }
   }
 
   // 子孫全体の期間（絞り込みで隠れた子孫も含めた、実際の期間）
   const spanMemo = new Map<string, { start: string; end: string } | null>()
   const descendantSpan = (t: Ticket): { start: string; end: string } | null => {
-    if (spanMemo.has(t.fileName)) return spanMemo.get(t.fileName)!
+    if (spanMemo.has(t.key)) return spanMemo.get(t.key)!
     let span: { start: string; end: string } | null = null
-    for (const c of children.get(t.fileName) ?? [])
+    for (const c of children.get(t.key) ?? [])
       span = union(span, union(ticketSpan(c), descendantSpan(c)))
-    spanMemo.set(t.fileName, span)
+    spanMemo.set(t.key, span)
     return span
   }
 
   const rows: GanttRow[] = []
   const walk = (t: Ticket, depth: number, parentKey: string | null, path: string[]): void => {
-    const visibleChildren = (children.get(t.fileName) ?? [])
-      .filter((c) => visible.has(c.fileName))
+    const visibleChildren = (children.get(t.key) ?? [])
+      .filter((c) => visible.has(c.key))
       .sort(compareForGantt)
     const hasChildren = visibleChildren.length > 0
     const own = ticketSpan(t)
@@ -329,8 +331,8 @@ function ganttByParent(tickets: Ticket[], filter: ListFilter, today: string | nu
         ? `子チケットが親の期限（${due}）を過ぎています（最後は ${below.end}）`
         : null
     rows.push({
-      key: t.fileName,
-      fileName: t.fileName,
+      key: t.key,
+      fileKey: t.key,
       title: t.title,
       parentKey,
       depth,
@@ -339,7 +341,7 @@ function ganttByParent(tickets: Ticket[], filter: ListFilter, today: string | nu
       end: span?.end ?? null,
       status: t.status,
       priority: effectivePriority(t),
-      faded: !matched.has(t.fileName),
+      faded: !matched.has(t.key),
       warning,
       overdue: isOverdue(t, today),
       tag: t.tags[0] ?? null,
@@ -348,10 +350,10 @@ function ganttByParent(tickets: Ticket[], filter: ListFilter, today: string | nu
       hasChildren
     })
     for (const c of visibleChildren) {
-      walk(c, depth + 1, t.fileName, [...path, t.title || '（タイトルなし）'])
+      walk(c, depth + 1, t.key, [...path, t.title || '（タイトルなし）'])
     }
   }
-  for (const t of roots.filter((r) => visible.has(r.fileName)).sort(compareForGantt)) {
+  for (const t of roots.filter((r) => visible.has(r.key)).sort(compareForGantt)) {
     walk(t, 0, null, [])
   }
   return rows
@@ -399,7 +401,7 @@ function ganttByTag(
     )
     rows.push({
       key,
-      fileName: null,
+      fileKey: null,
       title: name,
       parentKey: null,
       depth: 0,
@@ -419,8 +421,8 @@ function ganttByTag(
     for (const t of members) {
       const own = ticketSpan(t)
       rows.push({
-        key: `${key}/${t.fileName}`,
-        fileName: t.fileName,
+        key: `${key}/${t.key}`,
+        fileKey: t.key,
         title: t.title,
         parentKey: key,
         depth: 1,

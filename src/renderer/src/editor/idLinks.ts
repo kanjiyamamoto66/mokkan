@@ -1,6 +1,7 @@
 // 本文の中のチケット・ノートの ID に印を付け、横にタイトルを薄く出す。Ctrl+クリック（macは⌘+クリック）で開く
 // 他のチケットやノートへの md のリンクも、リンク先のファイル名の先頭の ID で開く（ファイル名が変わっても開ける）
 // http/https のリンクも、同じ操作で既定のブラウザで開く（編集できる場所のリンクは、クリックしてもブラウザが開かないため）
+// notes/ の下の資料（md 以外のファイル）へのリンクは、同じ操作で資料の欄を開く（一覧になければ「見つからないリンク先」）
 // 画面の飾り（ProseMirror の decoration）だけで、本文（ファイル）には何も書かない
 
 import type { Node } from '@milkdown/kit/prose/model'
@@ -12,6 +13,14 @@ import { clickLabel, isModKey } from '../keys'
 
 export { findIds, type IdMatch } from '../../../shared/links'
 
+/** notes/ の下の資料（md 以外のファイル）へのリンクの行き先 */
+export interface NoteFileLink {
+  /** ファイル名（印の title に出す） */
+  name: string
+  /** 一覧にあるファイルのキー。一覧にない（消えた・名前が変わった）なら null */
+  key: string | null
+}
+
 export interface IdLinkOptions {
   /** ID のタイトル。チケットにもノートにもない ID なら undefined */
   titleOf: (id: string) => string | undefined
@@ -19,6 +28,10 @@ export interface IdLinkOptions {
   open: (id: string) => void
   /** http/https のリンクを開く。既定は window.open で、裏方（setWindowOpenHandler）が既定のブラウザに渡す */
   openUrl?: (url: string) => void
+  /** ID のないリンク先が notes/ の下の資料を指すなら、その行き先。資料へのリンクでなければ null */
+  noteFileOf?: (href: string) => NoteFileLink | null
+  /** 資料の欄を開く（一覧の「ファイル」の行を押したときと同じ） */
+  openFile?: (key: string) => void
 }
 
 /** 新しいウィンドウは作られず、裏方が http/https だけを既定のブラウザで開く（index.ts の setWindowOpenHandler） */
@@ -59,6 +72,24 @@ function decorate(doc: Node, options: IdLinkOptions): DecorationSet {
       )
     }
     const linkedId = link ? idFromHref(href) : null
+    // notes/ の下の資料（`[見積書](見積書.pdf)`）へのリンクは、一覧にあればその資料の欄を開く
+    const file = link && !linkedId && !isExternalUrl(href) ? options.noteFileOf?.(href) : null
+    if (file) {
+      decorations.push(
+        Decoration.inline(
+          pos,
+          pos + node.nodeSize,
+          {
+            class: file.key ? 'id-link file-link' : 'id-link file-link unknown',
+            title: file.key
+              ? `${file.name}（${clickLabel()}で開く）`
+              : `見つからないリンク先（${file.name}）`
+          },
+          { fileKey: file.key ?? undefined }
+        )
+      )
+      return true
+    }
     if (linkedId) {
       const title = options.titleOf(linkedId)
       decorations.push(
@@ -134,10 +165,17 @@ export function idLinks(options: IdLinkOptions): ReturnType<typeof $prose> {
             // Ctrl+クリック（Mac は ⌘+クリック。Mac の ⌃+クリックは右クリックなので開かない）
             if (!isModKey(event)) return false
             const found = key.getState(view.state)?.find(pos, pos) ?? []
-            const specs = found.map((d) => d.spec as { id?: string; url?: string })
+            const specs = found.map(
+              (d) => d.spec as { id?: string; url?: string; fileKey?: string }
+            )
             const id = specs.map((s) => s.id).find(Boolean)
             if (id && options.titleOf(id) !== undefined) {
               options.open(id)
+              return true
+            }
+            const fileKey = specs.map((s) => s.fileKey).find(Boolean)
+            if (fileKey && options.openFile) {
+              options.openFile(fileKey)
               return true
             }
             const url = specs.map((s) => s.url).find(Boolean)

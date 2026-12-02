@@ -6,15 +6,18 @@ import remarkGfm from 'remark-gfm'
 import remarkParse from 'remark-parse'
 import { unified } from 'unified'
 import { ARCHIVE_PREFIX } from './archive'
+import type { FileKey } from './folder'
 import {
   findIds,
   idFromHref,
   markdownLinkDestination,
   relativeLinkPath,
   resolveLinkPath,
+  splitHref,
   tasksPathOf
 } from './links'
 import { COMMON_FOLDER, isNoteKey, type Note } from './note'
+import { findLinkedNoteFile, type NoteFileIndex } from './noteFile'
 import { validDate } from './schedule'
 import { splitFrontmatter, type Ticket } from './ticket'
 
@@ -50,7 +53,8 @@ export const LINT_KIND_LABELS: Record<LintKind, string> = {
 }
 
 export const LINT_KIND_HINTS: Record<LintKind, string> = {
-  'broken-link': 'リンク先の ID のチケット・ノートがありません',
+  'broken-link':
+    'リンク先の ID のチケット・ノートか、リンク先の資料（notes/ の下の md 以外のファイル）がありません',
   'shifted-link':
     'リンク先はありますが、相対パスが今のファイルを指していません。アプリでは開けますが、ほかのエディタではたどれません',
   'no-index': 'プロジェクトのフォルダに、入口のノート（種類：入口）がありません',
@@ -63,8 +67,10 @@ export const LINT_KIND_HINTS: Record<LintKind, string> = {
 
 export interface LintItem {
   kind: LintKind
-  /** 対象のファイルのキー。入口がない（フォルダが対象）ときは null */
+  /** 対象のファイルのフォルダの中のパス（結果の md に書く）。入口がない（フォルダが対象）ときは null */
   fileName: string | null
+  /** 対象のファイルのキー（画面で開く）。入口がないときは null */
+  key: FileKey | null
   /** 対象のファイルのタイトル。入口がないときはフォルダ（`notes/` からの名前） */
   title: string
   /** 何が見つかったか（1行） */
@@ -141,9 +147,42 @@ export function bodyRefs(text: string): BodyRef[] {
   return refs
 }
 
+/** 本文の中の、ID のない md のリンク・画像の埋め込みのリンク先 */
+export interface BodyFileLink {
+  /** ファイルに書いてあるリンク先 */
+  href: string
+  /** ファイルの先頭から1で数えた行 */
+  line: number
+}
+
+/** リンクとして読むが、資料へのリンクとしては中を見ないもの（コードとして書いたもの・HTML） */
+const SKIP_FILE_LINK_TYPES = new Set(['code', 'inlineCode', 'html'])
+
+/**
+ * ファイルの本文の中の、ID のない md のリンクと画像の埋め込み（`![図](図.png)`）のリンク先（コードの中は除く）。
+ * notes/ の下の資料へのリンクを点検するのに使う。どこを指すかは見ない（noteFileLinkTarget で決める）
+ */
+export function bodyFileLinks(text: string): BodyFileLink[] {
+  const { body, line: firstLine } = bodyPart(text)
+  const links: BodyFileLink[] = []
+  const walk = (node: MdNode): void => {
+    if (SKIP_FILE_LINK_TYPES.has(node.type)) return
+    if (node.type === 'link' || node.type === 'definition' || node.type === 'image') {
+      const href = node.url ?? ''
+      if (href !== '' && idFromHref(href) === null) {
+        links.push({ href, line: firstLine + (node.position?.start.line ?? 1) - 1 })
+      }
+    }
+    node.children?.forEach(walk)
+  }
+  walk(parser.parse(body) as MdNode)
+  return links
+}
+
 // ---- 点検 ----
 
-function idsOf(file: Ticket | Note): string[] {
+/** そのファイルを指す ID（frontmatter の id と、ファイル名の先頭の ID） */
+export function idsOf(file: Ticket | Note): string[] {
   return [...new Set([file.id, file.fileId].filter((id): id is string => id !== null))]
 }
 
@@ -164,17 +203,25 @@ function projectOf(note: Note): string | null {
 
 /**
  * チケットとノートを点検する
- * - 切れたリンク・ずれたリンク：tickets/ とノートの本文（archive/ は片付けたものなので見ない）
+ * - 切れたリンク・ずれたリンク：tickets/ とノートの本文（archive/ は片付けたものなので見ない）。
+ *   notes/ の下の資料（md 以外のファイル）へのリンクと画像の埋め込みは、noteFiles にあるかで切れたリンクを決める
+ *   （findLinkedNoteFile。本文で開くときと同じ探し方。ファイルの名前は ID で探せないので、ずれたリンクにはしない）
  * - そのほか：知識のノートと、プロジェクトのフォルダ
  * @param today 今日（`YYYY-MM-DD`）
+ * @param noteFiles 同じフォルダの notes/ の下の資料の索引（noteFileIndex）。渡さなければ資料へのリンクは見ない
  * @returns 見つかったもの（LINT_KINDS の順、同じ種類はキーの順）
  */
-export function lintFiles(entries: readonly LintEntry[], today: string): LintItem[] {
+export function lintFiles(
+  entries: readonly LintEntry[],
+  today: string,
+  noteFiles?: NoteFileIndex
+): LintItem[] {
   const keyById = new Map<string, string>()
   for (const { file } of entries) {
     for (const id of idsOf(file)) if (!keyById.has(id)) keyById.set(id, file.fileName)
   }
   const refsByKey = new Map(entries.map((e) => [e.file.fileName, bodyRefs(e.text)] as const))
+  const textByKey = new Map(entries.map((e) => [e.file.fileName, e.text] as const))
   const items: LintItem[] = []
   const titleOf = (file: Ticket | Note): string => file.title || '（タイトルなし）'
 
@@ -191,6 +238,7 @@ export function lintFiles(entries: readonly LintEntry[], today: string): LintIte
         items.push({
           kind: 'broken-link',
           fileName: file.fileName,
+          key: file.key,
           title: titleOf(file),
           detail: ref.href
             ? `リンク先 ${ref.href} の ${ref.id} が見つかりません`
@@ -208,10 +256,28 @@ export function lintFiles(entries: readonly LintEntry[], today: string): LintIte
       items.push({
         kind: 'shifted-link',
         fileName: file.fileName,
+        key: file.key,
         title: titleOf(file),
         detail: `${ref.href} → ${relativeLinkPath(file.fileName, target)}`,
         line: ref.line,
         href: ref.href
+      })
+    }
+    // notes/ の下の資料へのリンク（一覧に出さない名前へのリンクは、ファイルがあるかもしれないので見ない）
+    if (!noteFiles) continue
+    const missing = new Set<string>()
+    for (const link of bodyFileLinks(textByKey.get(file.fileName) ?? '')) {
+      const found = findLinkedNoteFile(noteFiles, file.fileName, link.href)
+      if (found === null || found.file !== null || missing.has(link.href)) continue
+      missing.add(link.href)
+      items.push({
+        kind: 'broken-link',
+        fileName: file.fileName,
+        key: file.key,
+        title: titleOf(file),
+        detail: `リンク先 ${link.href} が見つかりません`,
+        line: link.line,
+        href: link.href
       })
     }
   }
@@ -231,6 +297,7 @@ export function lintFiles(entries: readonly LintEntry[], today: string): LintIte
     items.push({
       kind: 'no-index',
       fileName: null,
+      key: null,
       title: project,
       detail: '種類が「入口」のノートがありません',
       line: null,
@@ -245,7 +312,7 @@ export function lintFiles(entries: readonly LintEntry[], today: string): LintIte
     if (file.type !== 'knowledge') continue
     const ids = idsOf(file)
     const title = titleOf(file)
-    const base = { fileName: file.fileName, title, href: null }
+    const base = { fileName: file.fileName, key: file.key, title, href: null }
 
     const project = projectOf(file)
     if (project === null) {
@@ -317,24 +384,37 @@ export function lintFiles(entries: readonly LintEntry[], today: string): LintIte
 // ---- 被リンク ----
 
 export interface Backlink {
-  fileName: string
+  /** リンクのあるファイルのキー */
+  key: FileKey
   title: string
 }
 
 /**
  * そのファイルへのリンク（本文の md のリンクと、文字で書いた ID）があるファイル。自分は除く
  * チケットの parent・source はプロパティに出ているので含めない
- * @returns キーの順
+ * @param path 対象のファイルのフォルダの中のパス（entries は同じフォルダのもの）
+ * @returns フォルダの中のパスの順
  */
-export function backlinksOf(key: string, entries: readonly LintEntry[]): Backlink[] {
-  const target = entries.find((e) => e.file.fileName === key)
+export function backlinksOf(path: string, entries: readonly LintEntry[]): Backlink[] {
+  const target = entries.find((e) => e.file.fileName === path)
   if (!target) return []
-  const ids = idsOf(target.file)
+  return referencesTo(
+    idsOf(target.file),
+    entries.filter((e) => e.file.fileName !== path)
+  )
+}
+
+/**
+ * 本文に、その ID（md のリンク先の ID か、文字で書いた ID）を書いているファイル
+ * ほかのフォルダのファイルから、ID の文字で指しているものを探すときにも使う
+ * @returns フォルダの中のパスの順
+ */
+export function referencesTo(ids: readonly string[], entries: readonly LintEntry[]): Backlink[] {
   if (ids.length === 0) return []
   return entries
-    .filter((e) => e.file.fileName !== key && bodyRefs(e.text).some((r) => ids.includes(r.id)))
-    .map((e) => ({ fileName: e.file.fileName, title: e.file.title }))
-    .sort((a, b) => a.fileName.localeCompare(b.fileName))
+    .filter((e) => bodyRefs(e.text).some((r) => ids.includes(r.id)))
+    .sort((a, b) => a.file.fileName.localeCompare(b.file.fileName))
+    .map((e) => ({ key: e.file.key, title: e.file.title }))
 }
 
 // ---- ずれたリンクを直す ----
@@ -423,8 +503,8 @@ export function replaceLinkDestination(text: string, href: string, to: string): 
   }
   walk(parser.parse(body) as MdNode)
   if (ranges.length === 0) return null
-  const suffix = /[?#].*$/.exec(href)?.[0] ?? ''
-  const destination = markdownLinkDestination(to + suffix)
+  // 見出しなどの後ろは残す。ファイル名の # をそのまま書いた古いリンクなら、後ろはない（splitHref）
+  const destination = markdownLinkDestination(to, splitHref(href).suffix)
   let result = text
   for (const r of ranges.sort((a, b) => b.start - a.start)) {
     result = result.slice(0, r.start) + destination + result.slice(r.end)

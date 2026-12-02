@@ -12,14 +12,19 @@ import type { TagColors } from '../../../shared/tagColor'
 import { groupTags, tagChipLabel } from '../../../shared/tagKey'
 import { PRIORITY_LABELS, SORT_DIRECTION_LABELS, SORT_LABELS, STATUS_LABELS } from '../labels'
 import { tagStyle } from '../tagStyle'
+import type { FolderInfo } from '../../../shared/folders'
+import { folderStyle } from '../folderStyle'
+import { clearedFilter, isFiltering } from '../hooks/listData'
 
 interface Props {
   filter: ListFilter
+  /** 開いているフォルダ。2つ以上あるときだけ、フォルダの絞り込みを出す */
+  folders: FolderInfo[]
   tags: string[]
   /** これまでに入力された担当者の名前 */
   assignees: string[]
-  /** 自分の名前（個人設定）。空なら「自分」の選択は出さない */
-  userName: string
+  /** 自分の名前（全体の名前と、チームのフォルダごとの名前。myNames）。空なら「自分」の選択は出さない */
+  myNames: string[]
   /** 「着手日が先のものも表示」を出すか（一覧だけ） */
   showFutureStartOption: boolean
   /** 最新の絞り込み条件から新しい条件を作る関数を渡す（連続して押しても取りこぼさない） */
@@ -49,16 +54,30 @@ const INITIAL_DIRECTION: Record<SortKey, SortDirection> = {
   title: 'asc'
 }
 
-/** 担当者の選択肢。自分を先頭に、未割り当てを最後に置く */
+/**
+ * 担当者の選択肢。自分を先頭に、未割り当てを最後に置く
+ * 「自分」は自分の名前（フォルダごとに違うこともある）をまとめて選ぶ
+ */
 function assigneeChoices(
   assignees: string[],
-  userName: string
-): { value: string; label: string }[] {
+  myNames: string[]
+): { key: string; values: string[]; label: string; title?: string }[] {
   return [
-    ...(userName ? [{ value: userName, label: '自分' }] : []),
-    ...assignees.filter((a) => a !== userName).map((a) => ({ value: a, label: a })),
-    { value: UNASSIGNED, label: '未割り当て' }
+    ...(myNames.length > 0
+      ? [{ key: 'me', values: myNames, label: '自分', title: `自分（${myNames.join('・')}）` }]
+      : []),
+    ...assignees
+      .filter((a) => !myNames.includes(a))
+      .map((a) => ({ key: `name:${a}`, values: [a], label: a })),
+    { key: 'unassigned', values: [UNASSIGNED], label: '未割り当て' }
   ]
+}
+
+/** 選択肢の名前がすべて選ばれていれば外し、そうでなければすべて選ぶ */
+function toggleAll(list: string[], values: string[]): string[] {
+  return values.every((v) => list.includes(v))
+    ? list.filter((v) => !values.includes(v))
+    : [...list, ...values.filter((v) => !list.includes(v))]
 }
 
 function toggle<T>(list: T[], value: T): T[] {
@@ -67,9 +86,10 @@ function toggle<T>(list: T[], value: T): T[] {
 
 function FilterBar({
   filter,
+  folders,
   tags,
   assignees,
-  userName,
+  myNames,
   showFutureStartOption,
   onChange,
   sort,
@@ -78,7 +98,25 @@ function FilterBar({
   tagColors,
   actions
 }: Props): React.JSX.Element {
-  const trailing = actions && <div className="group filter-actions">{actions}</div>
+  // 絞り込みは起動の後も残るので、まとめて外せるようにする。
+  // 何も絞り込んでいなくても押せない形で出しておく（絞り込んだときにボタンが増えて、一覧がずれないように）
+  const filtering = isFiltering(filter, tagsOnly)
+  const clear = (
+    <button
+      className="ghost clear-filter"
+      disabled={!filtering}
+      title={
+        !filtering
+          ? '絞り込んでいるときに、まとめて外せます'
+          : tagsOnly
+            ? '選んだタグを外します'
+            : '絞り込みをすべて外します（並び順はそのまま）'
+      }
+      onClick={() => onChange((f) => clearedFilter(f, tagsOnly))}
+    >
+      絞り込みを解除
+    </button>
+  )
   const tagChip = (tag: string, label: string): React.JSX.Element => (
     <button
       key={tag}
@@ -138,13 +176,37 @@ function FilterBar({
     return (
       <div className="filters">
         {tagGroup}
-        {trailing}
+        <div className="group filter-actions">
+          {clear}
+          {actions}
+        </div>
       </div>
     )
   }
 
   return (
     <div className="filters">
+      {folders.length > 1 && (
+        <div className="group" title="選んだフォルダのものだけを出します（選んでいなければすべて）">
+          <span className="label">フォルダ</span>
+          {folders.map((folder) => (
+            <button
+              key={folder.id}
+              className={
+                filter.folders.includes(folder.id)
+                  ? 'chip folder-chip tag-colored on'
+                  : 'chip folder-chip tag-colored'
+              }
+              style={folderStyle(folder.hue)}
+              // 長い表示名は欠けるので、表示名も添える
+              title={folder.tasksDir ? `${folder.label}：${folder.tasksDir}` : folder.label}
+              onClick={() => onChange((f) => ({ ...f, folders: toggle(f.folders, folder.id) }))}
+            >
+              {folder.label}
+            </button>
+          ))}
+        </div>
+      )}
       {sort && onSortChange && (
         <div className="group">
           <span className="label">並び順</span>
@@ -199,16 +261,18 @@ function FilterBar({
           </button>
         ))}
       </div>
+      {/* 長さの変わらない項目の後ろ（ふつうは1行目の終わり）に置く。タグなどの後ろだと、折り返して1行増えやすい */}
+      <div className="group">{clear}</div>
       {tagGroup}
-      {(assignees.length > 0 || userName !== '') && (
+      {(assignees.length > 0 || myNames.length > 0) && (
         <div className="group">
           <span className="label">担当者</span>
-          {assigneeChoices(assignees, userName).map(({ value, label }) => (
+          {assigneeChoices(assignees, myNames).map(({ key, values, label, title }) => (
             <button
-              key={value === UNASSIGNED ? 'unassigned' : `name:${value}`}
-              className={filter.assignees.includes(value) ? 'chip on' : 'chip'}
-              title={value === userName ? `自分（${userName}）` : undefined}
-              onClick={() => onChange((f) => ({ ...f, assignees: toggle(f.assignees, value) }))}
+              key={key}
+              className={values.every((v) => filter.assignees.includes(v)) ? 'chip on' : 'chip'}
+              title={title}
+              onClick={() => onChange((f) => ({ ...f, assignees: toggleAll(f.assignees, values) }))}
             >
               {label}
             </button>
@@ -241,7 +305,7 @@ function FilterBar({
         />
         アーカイブも表示
       </label>
-      {trailing}
+      {actions && <div className="group filter-actions">{actions}</div>}
     </div>
   )
 }

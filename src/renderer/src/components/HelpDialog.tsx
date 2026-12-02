@@ -14,12 +14,14 @@ import {
   type HelpPrompt,
   type HelpTopic
 } from '../../../shared/help'
+import type { FolderInfo } from '../../../shared/folders'
+import { folderStyle } from '../folderStyle'
 
 interface Props {
   /** 最初に開くタブ（今の画面。初めての起動では「はじめに」で、見出しも「mokkan へようこそ」にする） */
   initial: HelpTopic
-  /** 今の tasks/ のフォルダ（「はじめに」に出す） */
-  tasksDir: string | null
+  /** 開いている mokkan のフォルダ（「はじめに」に、AI を起動するフォルダとして場所を出す） */
+  folders: FolderInfo[]
   onClose: () => void
 }
 
@@ -73,7 +75,8 @@ export function PromptList({ prompts }: { prompts: HelpPrompt[] }): React.JSX.El
 }
 
 /** はじめに：AI に指定するフォルダと、最初に頼む文 */
-function StartGuide({ tasksDir }: { tasksDir: string | null }): React.JSX.Element {
+function StartGuide({ folders }: { folders: FolderInfo[] }): React.JSX.Element {
+  const many = folders.length > 1
   const [service, setService] = useState<AiService>(DEFAULT_AI_SERVICE)
   const [copied, markCopied] = useCopied()
   const [error, setError] = useState<string | null>(null)
@@ -83,11 +86,11 @@ function StartGuide({ tasksDir }: { tasksDir: string | null }): React.JSX.Elemen
       .then(setService)
       .catch((e) => console.error('[mokkan] 使う AI の設定を読めませんでした', e))
   }, [])
-  const copyDir = async (): Promise<void> => {
+  const copyDir = async (folder: FolderInfo): Promise<void> => {
     setError(null)
     try {
-      await window.api.copyTasksDir()
-      markCopied('dir')
+      await window.api.copyTasksDir(folder.id)
+      markCopied(`dir:${folder.id}`)
     } catch (e) {
       setError(`コピーできませんでした：${(e as Error).message}`)
     }
@@ -105,12 +108,33 @@ function StartGuide({ tasksDir }: { tasksDir: string | null }): React.JSX.Elemen
         CLAUDE.md・AGENTS.md が AI への案内になり、AI は RULES.md
         の決まりでファイルを読み書きします。ほかのフォルダで起動すると、決まりを読まずに動くことがあります。
       </p>
-      <div className="help-folder">
-        <code>{tasksDir ?? '（まだフォルダを選んでいません）'}</code>
-        <button type="button" className="ghost" disabled={!tasksDir} onClick={() => void copyDir()}>
-          {copied === 'dir' ? 'コピーしました' : 'コピー'}
-        </button>
-      </div>
+      {many && (
+        <p className="help-text">
+          チームのフォルダを足しているときは、どのフォルダも同じ形の tasks
+          フォルダです。そのフォルダのチケットやノートのことを頼むときは、AI
+          をそのフォルダで起動します（ほかのフォルダのファイルは、本文に ID
+          の文字で書いてあるだけで、AI からは見えません）。
+        </p>
+      )}
+      {folders.map((f) => (
+        <div key={f.id} className="help-folder">
+          {many && (
+            <span className="folder-badge tag-colored" style={folderStyle(f.hue)}>
+              {f.label}
+            </span>
+          )}
+          <code>{f.tasksDir ?? '（まだフォルダを選んでいません）'}</code>
+          <button
+            type="button"
+            className="ghost"
+            disabled={!f.tasksDir}
+            aria-label={many ? `「${f.label}」の場所をコピー` : 'フォルダの場所をコピー'}
+            onClick={() => void copyDir(f)}
+          >
+            {copied === `dir:${f.id}` ? 'コピーしました' : 'コピー'}
+          </button>
+        </div>
+      ))}
       {error && <p className="dialog-error">{error}</p>}
       <ul className="help-launch">
         {START_LAUNCH[service].map((line) => (
@@ -144,7 +168,7 @@ function StartGuide({ tasksDir }: { tasksDir: string | null }): React.JSX.Elemen
   )
 }
 
-function HelpDialog({ initial, tasksDir, onClose }: Props): React.JSX.Element {
+function HelpDialog({ initial, folders, onClose }: Props): React.JSX.Element {
   const [topic, setTopic] = useState<HelpTopic>(initial)
   const section = topic === 'start' ? null : HELP_SECTIONS[topic]
 
@@ -183,7 +207,7 @@ function HelpDialog({ initial, tasksDir, onClose }: Props): React.JSX.Element {
         </div>
         <div role="tabpanel" className="help-body">
           {section === null ? (
-            <StartGuide tasksDir={tasksDir} />
+            <StartGuide folders={folders} />
           ) : (
             <>
               <h3>できること</h3>

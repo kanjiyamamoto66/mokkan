@@ -61,6 +61,19 @@ export function insertLink(view: EditorView, query: LinkQuery, title: string, hr
   view.focus()
 }
 
+/**
+ * きっかけの文字と打った文字を、ただの文字（ほかのフォルダのチケット・ノートの ID）に置き換える
+ * フォルダをまたぐ md のリンクは書かない決まり。ID は開いているすべてのフォルダから探して開ける
+ */
+export function insertPlainText(view: EditorView, query: LinkQuery, text: string): void {
+  const { state } = view
+  const tr = state.tr.replaceWith(query.from, query.to, state.schema.text(text))
+  // リンクの中で打っていても、入れた文字の後ろはリンクにしない
+  tr.removeStoredMark(state.schema.marks.link)
+  view.dispatch(tr)
+  view.focus()
+}
+
 /** `[[` で候補を出す Milkdown のプラグイン */
 export function linkSuggest(options: LinkSuggestOptions): ReturnType<typeof $prose> {
   return $prose(

@@ -1,17 +1,27 @@
 import {
   IPC,
   type CreateNoteRequest,
+  type KeyMoves,
   type Onboarding,
   type RuleFileStatus,
   type TemplateKind
 } from '../shared/api'
 import { asAiService, type AiService } from '../shared/aiService'
 import { isSafeNoteFolder } from '../shared/note'
+import { isExternalUrl } from '../shared/links'
+import { canOpenNoteFile, PREVIEW_MAX_BYTES, previewTypeOf } from '../shared/noteFile'
+import { needsRuleUpdate } from '../shared/ruleFiles'
 import { validDate } from '../shared/schedule'
 import { helpPromptText, notePromptText } from '../shared/help'
 import { asEditorWidth, isPaneView, type PaneView, type PaneWidths } from '../shared/paneWidth'
-import { asListSort, type ListSort } from '../shared/ticket'
+import { asListFilter, asListSort, type ListFilter, type ListSort } from '../shared/ticket'
 import { asWorkHours, dayEditError, isValidDate, type DayEdit, type WorkHours } from '../shared/day'
+import { PERSONAL_FOLDER, isFolderId, type FolderId } from '../shared/folder'
+import { folderLabelError, userNameError, type FolderLookPatch } from '../shared/folders'
+import { toKeyMoves } from './folderRegistry'
+import { MAX_SEARCH_HITS } from './store/fileQuery'
+import { compareHits, type SearchHit } from '../shared/search'
+import type { Backlink } from '../shared/lint'
 import type { TaskStore } from './taskStore'
 
 // electron に依存しない部分だけをここに置き、Node 上でテストできるようにする
@@ -224,6 +234,67 @@ export function requireHue(value: unknown): number | null {
   return value
 }
 
+/** フォルダの ID として正しいか確かめる（開いているかは FolderRegistry が確かめる） */
+export function requireFolderId(value: unknown): FolderId {
+  if (typeof value !== 'string' || !isFolderId(value)) {
+    throw new Error('フォルダの ID が正しくありません')
+  }
+  return value
+}
+
+/**
+ * 画面から来た検索の指定を確かめる。文字起こしを探すのは true のときだけ。
+ * folders はフォルダの ID の配列（空・なしなら、開いているすべてのフォルダ）
+ */
+export function normalizeSearchOptions(value: unknown): {
+  includeTranscript: boolean
+  folders: FolderId[]
+} {
+  if (typeof value !== 'object' || value === null) return { includeTranscript: false, folders: [] }
+  const { includeTranscript, folders } = value as Record<string, unknown>
+  return {
+    includeTranscript: includeTranscript === true,
+    folders:
+      folders === undefined || folders === null
+        ? []
+        : Array.isArray(folders)
+          ? folders.map(requireFolderId)
+          : (() => {
+              throw new Error('検索のフォルダの指定が正しくありません')
+            })()
+  }
+}
+
+/** 画面から来たフォルダの ID。渡されていなければ個人のフォルダ */
+export function optionalFolderId(value: unknown): FolderId {
+  return value === undefined || value === null ? PERSONAL_FOLDER : requireFolderId(value)
+}
+
+/**
+ * フォルダの表示名と色の変更を確かめる。表示名は前後の空白を除く。
+ * 書いていない項目はそのまま、null（と空の表示名）は既定に戻す
+ * @throws 表示名が長い・制御文字がある、色相が 0〜359 の整数でない
+ */
+export function normalizeFolderLook(value: unknown): FolderLookPatch {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) {
+    throw new Error('表示名と色が正しくありません')
+  }
+  const { label, hue } = value as Record<string, unknown>
+  const patch: FolderLookPatch = {}
+  if (label === null) patch.label = null
+  else if (label !== undefined) {
+    const trimmed = requireString(label, 'label').trim()
+    if (trimmed === '') patch.label = null
+    else {
+      const error = folderLabelError(trimmed)
+      if (error) throw new Error(error)
+      patch.label = trimmed
+    }
+  }
+  if (hue !== undefined) patch.hue = requireHue(hue)
+  return patch
+}
+
 export { isExternalUrl } from '../shared/links'
 
 type TicketStore = Pick<
@@ -245,7 +316,11 @@ type TicketStore = Pick<
   | 'moveNote'
   | 'lint'
   | 'backlinks'
+  | 'idsOf'
+  | 'referencesTo'
   | 'fixLink'
+  | 'noteFilePath'
+  | 'readNoteFile'
 >
 
 /** 「直す」で受け取るリンク先の長さの上限 */
@@ -254,95 +329,242 @@ const MAX_HREF_LENGTH = 2000
 /** IPC のハンドラー。引数は ipcMain.handle の event を除いたもの */
 export type IpcHandler = (...args: unknown[]) => unknown
 
+/** ハンドラーが TaskStore を選ぶ方法（FolderRegistry。テストでは偽物を渡す） */
+export interface StoreLookup {
+  /**
+   * 画面から来たキーを確かめ、フォルダの TaskStore とフォルダの中のパスを選ぶ
+   * @throws キーの形でない・開いていないフォルダのキー
+   */
+  resolve(key: unknown): { store: TicketStore; folder: FolderId; path: string }
+  /**
+   * そのフォルダの TaskStore
+   * @throws 開いていないフォルダ
+   */
+  get(folder: FolderId): TicketStore
+  /** 個人のフォルダの TaskStore（フォルダごとの操作で、まだ個人のフォルダだけに行うもの） */
+  personal(): TicketStore
+  /** 開いているフォルダ（個人のフォルダが先頭） */
+  openFolders(): Array<{ folder: FolderId; store: TicketStore }>
+}
+
 /**
  * チケットを読み書きする IPC のハンドラーを作る。
- * 画面から来た引数はここで確かめてから TaskStore に渡す。
+ * 画面から来た引数はここで確かめてから TaskStore に渡す。ファイルはキーで受け取り、
+ * TaskStore にはフォルダの中のパスで渡す。TaskStore が返したパスは、キーにして画面に返す
  */
 export function ticketHandlers(
-  getStore: () => TicketStore,
+  folders: StoreLookup,
   openPath: (path: string) => Promise<string>
 ): Record<string, IpcHandler> {
   return {
-    [IPC.readTicket]: (fileName) => getStore().readTicket(requireString(fileName, 'fileName')),
+    [IPC.readTicket]: (key) => {
+      const { store, path } = folders.resolve(key)
+      return store.readTicket(path)
+    },
 
     // force は true のときだけ上書きする。true 以外（文字列の "true" なども）は false 扱い
-    [IPC.saveTicket]: (fileName, baseText, newText, force) =>
-      getStore().saveTicket(
-        requireString(fileName, 'fileName'),
+    [IPC.saveTicket]: (key, baseText, newText, force) => {
+      const { store, path } = folders.resolve(key)
+      return store.saveTicket(
+        path,
         requireString(baseText, 'baseText'),
         requireString(newText, 'newText'),
         force === true
-      ),
+      )
+    },
 
-    [IPC.discardIfEmpty]: (fileName) =>
-      getStore().discardIfEmpty(requireString(fileName, 'fileName')),
+    [IPC.discardIfEmpty]: (key) => {
+      const { store, path } = folders.resolve(key)
+      return store.discardIfEmpty(path)
+    },
 
-    [IPC.archiveTicket]: (fileName) =>
-      getStore().archiveTicket(requireString(fileName, 'fileName')),
+    [IPC.archiveTicket]: (key) => {
+      const { store, folder, path } = folders.resolve(key)
+      return store.archiveTicket(path).then((moves) => toKeyMoves(folder, moves))
+    },
 
-    [IPC.restoreTicket]: (fileName) =>
-      getStore().restoreTicket(requireString(fileName, 'fileName')),
+    [IPC.restoreTicket]: (key) => {
+      const { store, folder, path } = folders.resolve(key)
+      return store.restoreTicket(path).then((moves) => toKeyMoves(folder, moves))
+    },
 
-    [IPC.archiveDoneBefore]: (cutoff) => {
+    // まとめてアーカイブは、画面が渡したフォルダ（絞り込みで選んでいるもの）だけで行う。渡されなければ個人のフォルダだけ
+    // （チームのフォルダのチケットは共有しているので、ほかの人のものまで黙って移さない）
+    [IPC.archiveDoneBefore]: (cutoff, only) => {
       const date = validDate(requireString(cutoff, 'cutoff'))
       if (!date) throw new Error('日付が正しくありません')
-      return getStore().archiveDoneBefore(date)
+      const targets =
+        only === undefined || only === null
+          ? [PERSONAL_FOLDER]
+          : Array.isArray(only)
+            ? only.map(requireFolderId)
+            : (() => {
+                throw new Error('アーカイブするフォルダの指定が正しくありません')
+              })()
+      const archiveIn = async (): Promise<KeyMoves> => {
+        const moved: KeyMoves = {}
+        for (const { folder, store } of folders.openFolders()) {
+          if (!targets.includes(folder)) continue
+          Object.assign(moved, toKeyMoves(folder, await store.archiveDoneBefore(date)))
+        }
+        return moved
+      }
+      return archiveIn()
     },
 
-    [IPC.deleteTicket]: (fileName) => getStore().deleteTicket(requireString(fileName, 'fileName')),
+    [IPC.deleteTicket]: (key) => {
+      const { store, path } = folders.resolve(key)
+      return store.deleteTicket(path)
+    },
 
-    [IPC.checkRuleFiles]: () => getStore().checkRuleFiles(),
+    // ルールのファイルは、フォルダごとに確かめて更新する（渡されていなければ個人のフォルダ）
+    [IPC.checkRuleFiles]: (folder) => folders.get(optionalFolderId(folder)).checkRuleFiles(),
 
-    [IPC.updateRuleFiles]: (names) =>
-      getStore().updateRuleFiles(requireStringArray(names, 'names')),
+    [IPC.updateRuleFiles]: (names, folder) =>
+      folders.get(optionalFolderId(folder)).updateRuleFiles(requireStringArray(names, 'names')),
 
-    [IPC.setTagColor]: (tag, hue) => getStore().setTagColor(normalizeTag(tag), requireHue(hue)),
+    [IPC.setTagColor]: (tag, hue) =>
+      folders.personal().setTagColor(normalizeTag(tag), requireHue(hue)),
 
-    [IPC.listTemplates]: () => getStore().listTemplates(),
+    // テンプレートは、作る先のフォルダの templates/ から選ぶ
+    [IPC.listTemplates]: (folder) => folders.get(optionalFolderId(folder)).listTemplates(),
 
     // フォルダの名前の決まり（使えない文字など）は裏方で確かめて、分かる文で返す
-    [IPC.createNoteFolder]: (parent, name) => {
+    // 作る先は、ノートの画面の木で選んでいる mokkan のフォルダ（渡されなければ個人のフォルダ）
+    [IPC.createNoteFolder]: (parent, name, folder) => {
       const folderName = requireString(name, 'name')
       if (folderName.length > MAX_NAME_LENGTH) throw new Error('フォルダの名前が長すぎます')
-      return getStore().createNoteFolder(normalizeNoteFolder(parent), folderName)
+      return folders
+        .get(optionalFolderId(folder))
+        .createNoteFolder(normalizeNoteFolder(parent), folderName)
     },
 
-    [IPC.moveNote]: (fileName, folder) =>
-      getStore().moveNote(requireString(fileName, 'fileName'), normalizeNoteFolder(folder)),
+    [IPC.moveNote]: (key, noteFolder) => {
+      const { store, folder, path } = folders.resolve(key)
+      return store
+        .moveNote(path, normalizeNoteFolder(noteFolder))
+        .then((moves) => toKeyMoves(folder, moves))
+    },
 
-    // 検索の文字列は長さだけを確かめる（ファイルには書かない）。文字起こしを探すのは true のときだけ
+    // 検索の文字列は長さだけを確かめる（ファイルには書かない）。文字起こしを探すのは true のときだけ。
+    // 開いているすべてのフォルダを探し（folders を渡されたら、そのフォルダだけ）、当たったものを合わせて並べる
     [IPC.search]: (query, options) => {
       const q = requireString(query, 'query')
       if (q.length > MAX_QUERY_LENGTH) throw new Error('検索の文字列が長すぎます')
-      const includeTranscript =
-        typeof options === 'object' &&
-        options !== null &&
-        (options as Record<string, unknown>).includeTranscript === true
-      return getStore().search(q, { includeTranscript })
+      const { includeTranscript, folders: only } = normalizeSearchOptions(options)
+      const searchAll = async (): Promise<SearchHit[]> => {
+        const targets = folders
+          .openFolders()
+          .filter(({ folder }) => only.length === 0 || only.includes(folder))
+        const hits = await Promise.all(
+          targets.map(({ store }) => store.search(q, { includeTranscript }))
+        )
+        return hits.flat().sort(compareHits).slice(0, MAX_SEARCH_HITS)
+      }
+      return searchAll()
     },
 
-    // 今日の日付は裏方で決める（画面から受け取らない）
-    [IPC.lint]: () => getStore().lint(),
+    // 今日の日付は裏方で決める（画面から受け取らない）。点検はフォルダごと（渡されなければ個人のフォルダ）
+    [IPC.lint]: (folder) => folders.get(optionalFolderId(folder)).lint(),
 
-    [IPC.backlinks]: (fileName) => getStore().backlinks(requireString(fileName, 'fileName')),
+    // 同じフォルダの被リンク（md のリンクと ID）に、ほかのフォルダから ID の文字で指しているものを足す
+    [IPC.backlinks]: (key) => {
+      const { store, folder, path } = folders.resolve(key)
+      const collect = async (): Promise<Backlink[]> => {
+        const own = await store.backlinks(path)
+        const ids = store.idsOf(path)
+        const others = await Promise.all(
+          folders
+            .openFolders()
+            .filter((f) => f.folder !== folder)
+            .map((f) => f.store.referencesTo(ids))
+        )
+        return [...own, ...others.flat()]
+      }
+      return collect()
+    },
 
     // 書き換えるのは、TaskStore が一覧にあるファイルのうち、そのリンク先のリンクだけ
-    [IPC.fixLink]: (fileName, href) => {
+    [IPC.fixLink]: (key, href) => {
+      const { store, path } = folders.resolve(key)
       const h = requireString(href, 'href')
       if (h === '' || h.length > MAX_HREF_LENGTH) throw new Error('リンク先が正しくありません')
-      return getStore().fixLink(requireString(fileName, 'fileName'), h)
+      return store.fixLink(path, h)
     },
 
-    [IPC.openExternal]: async (fileName) => {
-      const path = getStore().ticketPath(requireString(fileName, 'fileName'))
-      const error = await openPath(path)
+    [IPC.openExternal]: async (key) => {
+      const { store, path } = folders.resolve(key)
+      const error = await openPath(store.ticketPath(path))
       if (error) throw new Error(error)
     }
   }
 }
 
-/** 自分の名前の長さの上限 */
-const MAX_USER_NAME_LENGTH = 100
+/** notes/ の下の md 以外のファイルを OS に渡す方法（electron の shell。テストでは偽物を渡す） */
+export interface NoteFileShell {
+  /** 既定のアプリで開く。失敗したら理由の文字を返す（成功なら空文字） */
+  openPath: (path: string) => Promise<string>
+  /** エクスプローラー（Mac は Finder）で、そのファイルを選んだ状態で開く */
+  showItemInFolder: (path: string) => void
+}
+
+/**
+ * notes/ の下の md 以外のファイルを開く IPC のハンドラーを作る。
+ * パスは画面から受け取らず、キーから TaskStore の一覧にあるファイルだけを選ぶ（noteFilePath）。
+ * 既定のアプリで開くのは、開いてよい拡張子（canOpenNoteFile）だけ。チームのフォルダには、ほかの人が置いた
+ * 実行できるファイルも同期されて来るため、それを mokkan から動かさない
+ */
+export function noteFileHandlers(
+  folders: Pick<StoreLookup, 'resolve'>,
+  shell: NoteFileShell
+): Record<string, IpcHandler> {
+  return {
+    [IPC.openNoteFile]: async (key) => {
+      const { store, path } = folders.resolve(key)
+      const full = await store.noteFilePath(path)
+      if (!canOpenNoteFile(path.slice(path.lastIndexOf('/') + 1))) {
+        throw new Error(
+          'mokkan からは開けない種類のファイルです。「フォルダで表示」から開いてください'
+        )
+      }
+      const error = await shell.openPath(full)
+      if (error) throw new Error(error)
+    },
+    [IPC.revealNoteFile]: async (key) => {
+      const { store, path } = folders.resolve(key)
+      shell.showItemInFolder(await store.noteFilePath(path))
+    },
+    // 右の欄のプレビュー用に中身を渡す。PDF と画像だけ（previewTypeOf）で、PREVIEW_MAX_BYTES まで
+    [IPC.readNoteFile]: async (key) => {
+      const { store, path } = folders.resolve(key)
+      if (!previewTypeOf(path.slice(path.lastIndexOf('/') + 1))) {
+        throw new Error('プレビューできない種類のファイルです')
+      }
+      return store.readNoteFile(path, PREVIEW_MAX_BYTES)
+    }
+  }
+}
+
+/** Chromium の PDF ビューア（Electron に組み込みの拡張）のフレームの origin */
+export const PDF_VIEWER_ORIGIN = 'chrome-extension://mhjfbmdgcfjbbpaeojofohoefgiehjai'
+
+/**
+ * 主の窓がページを移ろうとしたときに、どうするかを決める
+ * - 同じページの読み込み直し（location.reload や開発中の Vite の再読み込み）は通す（allow）
+ * - 右の欄に PDF を出しているときの http/https への移動は、PDF の中のリンクを押したものなので、既定のブラウザで開く（external）。
+ *   PDF ビューアのリンクは、移動を始めたフレーム（initiator）が空で、主の窓そのものを移そうとするため、PDF ビューアのフレームがあるかで見分ける
+ * - ほかは止める（block）。ほかのページへ移ると、そのページからも preload の window.api が使えてしまうため
+ * @param frameUrls 主の窓の中のフレームの URL（webContents.mainFrame.framesInSubtree）
+ */
+export function navigationAction(
+  url: string,
+  currentUrl: string,
+  frameUrls: readonly string[]
+): 'allow' | 'external' | 'block' {
+  if (url === currentUrl) return 'allow'
+  const showingPdf = frameUrls.some((u) => u.startsWith(`${PDF_VIEWER_ORIGIN}/`))
+  return showingPdf && isExternalUrl(url) ? 'external' : 'block'
+}
 
 /**
  * 画面から来た自分の名前を確かめて整える（前後の空白を除く）
@@ -350,11 +572,8 @@ const MAX_USER_NAME_LENGTH = 100
  */
 export function normalizeUserName(value: unknown): string {
   const name = requireString(value, 'userName').trim()
-  // eslint-disable-next-line no-control-regex
-  if (/[\u0000-\u001f\u007f]/.test(name)) throw new Error('名前に改行などの制御文字は使えません')
-  if (name.length > MAX_USER_NAME_LENGTH) {
-    throw new Error(`名前は${MAX_USER_NAME_LENGTH}文字までにしてください`)
-  }
+  const error = userNameError(name)
+  if (error) throw new Error(error)
   return name
 }
 
@@ -374,7 +593,8 @@ export function decideOnboarding(
   if (lastVersion === currentVersion) return Promise.resolve(null)
   if (lastVersion === null && userName.trim() === '') return Promise.resolve('first')
   return ruleStates().then((states) =>
-    states.some((s) => s.state !== 'same') ? 'rules-updated' : null
+    // 手で直したもの・新しい版の mokkan で更新したもの（different）と、テンプレートの見本がないだけでは案内しない
+    needsRuleUpdate(states) ? 'rules-updated' : null
   )
 }
 
@@ -407,11 +627,11 @@ export function onboardingHandlers(deps: {
 /**
  * ヘルプと「AI に頼む文をコピー」の IPC のハンドラー。画面からは文の id かノートのキーだけを受け取り、
  * 文は help.ts から作って書く（画面から任意の文字を受け取ってクリップボードに書かせない）
- * @param hasNote 今読み込んでいるノートのキーか
+ * @param notePath 今読み込んでいるノートのキーなら、そのフォルダの中のパス。そうでなければ null（キーの形でないときも）
  */
 export function helpHandlers(
   writeClipboard: (text: string) => void,
-  hasNote: (noteKey: string) => boolean
+  notePath: (noteKey: unknown) => string | null
 ): Record<string, IpcHandler> {
   return {
     [IPC.copyHelpPrompt]: (id) => {
@@ -419,10 +639,10 @@ export function helpHandlers(
       if (text === null) throw new Error('ヘルプの文が見つかりません')
       writeClipboard(text)
     },
-    [IPC.copyNotePrompt]: (noteFileName) => {
-      const key = requireString(noteFileName, 'noteFileName')
-      if (!hasNote(key)) throw new Error('ノートが見つかりません')
-      writeClipboard(notePromptText(key))
+    [IPC.copyNotePrompt]: (noteKey) => {
+      const path = notePath(noteKey)
+      if (path === null) throw new Error('ノートが見つかりません')
+      writeClipboard(notePromptText(path))
     }
   }
 }
@@ -430,6 +650,8 @@ export function helpHandlers(
 interface SettingsStore {
   getListSort: () => ListSort | null
   saveListSort: (sort: ListSort) => void
+  getListFilter: () => ListFilter | null
+  saveListFilter: (filter: ListFilter) => void
   getPaneWidths: () => PaneWidths
   savePaneWidth: (view: PaneView, width: number | null) => void
   getUserName: () => string
@@ -452,6 +674,14 @@ export function settingsHandlers(settings: SettingsStore): Record<string, IpcHan
       const valid = asListSort(sort)
       if (!valid) throw new Error('並び順の値が正しくありません')
       settings.saveListSort(valid)
+    },
+
+    [IPC.getListFilter]: () => settings.getListFilter(),
+
+    [IPC.setListFilter]: (filter) => {
+      const valid = asListFilter(filter)
+      if (!valid) throw new Error('絞り込みの値が正しくありません')
+      settings.saveListFilter(valid)
     },
 
     [IPC.getPaneWidths]: () => settings.getPaneWidths(),

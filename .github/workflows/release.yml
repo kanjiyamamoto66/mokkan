@@ -49,6 +49,10 @@ jobs:
             exit 1
           fi
 
+      # ルールのファイルの「前の版」の見分けに使う一覧が、リリースのタグと合っているか（npm run rule-history）
+      - name: 前の版のルールのファイルの一覧を確かめる
+        run: node scripts/make-rule-history.mjs --check
+
       # postinstallでElectron本体のダウンロードも行う
       - run: npm ci
 

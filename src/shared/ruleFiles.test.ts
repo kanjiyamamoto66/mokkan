@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest'
-import { isRuleBundle, ruleFileLabel, skillNameOf, skillPath, withRuleBundle } from './ruleFiles'
+import {
+  initialRuleChoice,
+  isRuleBundle,
+  ruleFileLabel,
+  skillNameOf,
+  skillPath,
+  withRuleBundle
+} from './ruleFiles'
 
 const ALL = [
   'RULES.md',
@@ -46,6 +53,28 @@ describe('ルールのファイル', () => {
   it('まとまりを選ばなければそのまま。知らない名前も残す', () => {
     expect(withRuleBundle(['TEMPLATE.md'], ALL)).toEqual(['TEMPLATE.md'])
     expect(withRuleBundle(['../x.md', 'TEMPLATE.md'], ALL)).toEqual(['TEMPLATE.md', '../x.md'])
+  })
+
+  it('初めから選ぶのは前の版・ないもの。まとまりを選んだら、原本と違うまとまりのほかのものも選ぶ', () => {
+    const skillA = skillPath('mokkan-creating-tasks-from-notes')
+    const skillB = skillPath('mokkan-tidying-tickets')
+    // skill が1つないと、手で直した（新しい版で更新した）RULES.md もまとめて置き換わるので、選んで確認に出す
+    expect(
+      initialRuleChoice([
+        { name: 'RULES.md', state: 'different' },
+        { name: 'CLAUDE.md', state: 'different' },
+        { name: skillA, state: 'missing' },
+        { name: skillB, state: 'same' }
+      ])
+    ).toEqual(['RULES.md', skillA])
+    // まとまりを選ばなければ、原本と違うものは選ばない
+    expect(
+      initialRuleChoice([
+        { name: 'RULES.md', state: 'different' },
+        { name: 'TEMPLATE.md', state: 'older' },
+        { name: skillA, state: 'same' }
+      ])
+    ).toEqual(['TEMPLATE.md'])
   })
 
   it('設定の画面では skill を名前で出す', () => {

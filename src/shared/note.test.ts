@@ -1,6 +1,7 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { withKey } from './testing'
 import { NOTE_FIELD_ORDER, setFields } from './frontmatter'
 import {
   appendHomework,
@@ -47,7 +48,7 @@ created: 2026-10-20
 `
 
 function note(partial: Partial<Note> & { id: string }): Note {
-  return {
+  return withKey({
     fileName: `notes/${partial.id}.md`,
     folder: '',
     fileId: partial.id,
@@ -61,13 +62,15 @@ function note(partial: Partial<Note> & { id: string }): Note {
     modified: null,
     parseError: null,
     ...partial
-  }
+  })
 }
 
 describe('parseNote', () => {
   it('frontmatter とタイトルを読む', () => {
     expect(parseNote('notes/20261019-1400-m3k8_A社定例.md', meeting)).toEqual({
       fileName: 'notes/20261019-1400-m3k8_A社定例.md',
+      folderId: 'personal',
+      key: 'personal:notes/20261019-1400-m3k8_A社定例.md',
       folder: '',
       fileId: '20261019-1400-m3k8',
       id: '20261019-1400-m3k8',
@@ -258,9 +261,9 @@ describe('ticketsFromNote と警告', () => {
       ticketWith('20261019-1500-cccc', null)
     ]
     const notes = [n, note({ id: '20261019-1500-cccc' })]
-    expect(findWarnings(tickets, notes).map((w) => [w.kind, w.fileNames])).toEqual([
-      ['duplicate-id', ['20261019-1500-cccc.md', 'notes/20261019-1500-cccc.md']],
-      ['missing-source', ['20261019-1500-bbbb.md']]
+    expect(findWarnings(tickets, notes).map((w) => [w.kind, w.keys])).toEqual([
+      ['duplicate-id', ['personal:20261019-1500-cccc.md', 'personal:notes/20261019-1500-cccc.md']],
+      ['missing-source', ['personal:20261019-1500-bbbb.md']]
     ])
   })
 

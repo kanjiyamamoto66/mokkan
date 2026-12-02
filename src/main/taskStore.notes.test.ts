@@ -4,8 +4,10 @@ import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it } from 'vitest'
-import type { AppState } from '../shared/api'
-import { MAX_NOTE_FOLDER_DEPTH, SAMPLE_TEMPLATES, TaskStore } from './taskStore'
+import type { FolderState } from '../shared/api'
+import { bodyRefs } from '../shared/lint'
+import { SAMPLE_TEMPLATES } from './store/ruleFiles'
+import { MAX_NOTE_FOLDER_DEPTH, TaskStore } from './taskStore'
 
 /** 条件を満たすまで待つ（ファイル監視は非同期なので） */
 async function waitFor(check: () => boolean, timeoutMs = 5000): Promise<void> {
@@ -24,7 +26,7 @@ describe('TaskStore：テンプレートとノートのフォルダ', () => {
   let tasksDir: string
   let notesDir: string
   let store: TaskStore | null
-  let latest: AppState | null
+  let latest: FolderState | null
 
   beforeEach(() => {
     tasksDir = mkdtempSync(join(tmpdir(), 'mokkan-test-'))
@@ -273,6 +275,26 @@ describe('TaskStore：テンプレートとノートのフォルダ', () => {
       )
     })
 
+    it('タイトルに # があるチケットへの書き戻しは、リンク先の # を書き換え、ID で読める', async () => {
+      mkdirSync(notesDir)
+      const key = 'notes/20261101-0900-aaaa.md'
+      const text = noteText('20261101-0900-aaaa', '定例') + '\n## 宿題\n\n- #12 の対応\n'
+      writeFileSync(join(tasksDir, key), text)
+      const s = await startStore()
+
+      const result = await s.createTicketFromNote(key, text, '#12 の対応', '', {
+        homeworkItem: '#12 の対応'
+      })
+      expect(result.status).toBe('created')
+      if (result.status !== 'created') return
+      const id = result.fileName.slice(0, 18)
+      expect(result.fileName).toBe(`${id}_#12 の対応.md`)
+      expect(result.noteText).toContain(
+        `- #12 の対応 → [${id}](<../tickets/${id}_%2312 の対応.md>)`
+      )
+      expect(bodyRefs(result.noteText).map((r) => r.id)).toContain(id)
+    })
+
     it('共通/ のノートからは、フォルダ名のタグを付けない', async () => {
       mkdirSync(join(notesDir, '共通'), { recursive: true })
       const key = 'notes/共通/20261101-0900-aaaa.md'
@@ -348,8 +370,8 @@ describe('TaskStore：テンプレートとノートのフォルダ', () => {
     it('被リンクは、本文のリンクと ID で指しているファイル', async () => {
       const s = await startStore()
       expect(await s.backlinks('notes/共通/20261101-0900-kn01_手順.md')).toEqual([
-        { fileName: '20261101-0900-t001.md', title: '見積' },
-        { fileName: 'notes/案件A/20261101-0900-mt01_定例.md', title: '定例' }
+        { key: 'personal:20261101-0900-t001.md', title: '見積' },
+        { key: 'personal:notes/案件A/20261101-0900-mt01_定例.md', title: '定例' }
       ])
       expect(await s.backlinks('notes/ない.md')).toEqual([])
     })
