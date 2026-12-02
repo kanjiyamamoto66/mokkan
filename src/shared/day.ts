@@ -67,6 +67,11 @@ export interface DayEntry {
   /** 内容の最初の md のリンクの文字とリンク先。なければ null */
   label: string | null
   href: string | null
+  /**
+   * ほかのフォルダ（チームのフォルダ）のチケットを、内容の終わりの括弧の ID で指しているときの ID
+   * （`見積を作る（20261124-1000-abcd）`。このとき label は括弧の前の文字）。リンクがあれば null
+   */
+  refId: string | null
 }
 
 /** 決まった形にできなかった行（`- 10:00 定例` など）。消さずに表示だけする */
@@ -87,6 +92,25 @@ const ENTRY_LINE = /^- (\d{1,2}:\d{2})-(\d{1,2}:\d{2})[ \t]+(\S.*?)[ \t]*$/
  */
 const TIME_LIKE_LINE = /^[-*+][ \t]*\d{1,2}:\d{2}/
 const FIRST_LINK = /\[([^\]]*)\]\((<[^>]*>|[^)\s]*)\)/
+
+/** 内容の終わりの括弧の ID（全角か半角の括弧）。ほかのフォルダのチケットを置いた行の書き方 */
+const REF_ID = /[（(](\d{8}-\d{4}-[a-z0-9]{4})[）)]$/
+
+/**
+ * ほかのフォルダのチケットを置いた行の、ID とその前の文字。そうでなければ null
+ * フォルダをまたぐ md のリンクは書かないので、時間割には `タイトル（ID）` と書き、アプリは ID で探す
+ */
+export function refIdOf(content: string): { label: string; id: string } | null {
+  const m = REF_ID.exec(content)
+  if (!m) return null
+  return { label: content.slice(0, m.index).trim(), id: m[1] }
+}
+
+/** ほかのフォルダのチケットを時間割に置くときの内容（`タイトル（ID）`。改行は空白にする） */
+export function idRefContent(title: string, id: string): string {
+  const label = title.replace(/[\r\n]+/g, ' ').trim() || '（タイトルなし）'
+  return `${label}（${id}）`
+}
 
 /** 内容の最初の md のリンク */
 export function linkOf(content: string): { label: string; href: string } | null {
@@ -116,7 +140,17 @@ function parseEntryLine(raw: string): Omit<DayEntry, 'line'> | null {
   const end = parseTime(m[2])
   if (start === null || end === null || start >= MINUTES_PER_DAY || end <= start) return null
   const link = linkOf(m[3])
-  return { raw, start, end, content: m[3], label: link?.label ?? null, href: link?.href ?? null }
+  if (link) return { raw, start, end, content: m[3], ...link, refId: null }
+  const ref = refIdOf(m[3])
+  return {
+    raw,
+    start,
+    end,
+    content: m[3],
+    label: ref ? ref.label || null : null,
+    href: null,
+    refId: ref?.id ?? null
+  }
 }
 
 /** 日のファイルの、時間割の行と読めない行を読む。ほかの行は読まない */
@@ -401,14 +435,14 @@ export function otherTickets(
   placedIds: Set<string>,
   query: string
 ): Ticket[] {
-  const shown = new Set([...candidates.focus, ...candidates.started].map((t) => t.fileName))
+  const shown = new Set([...candidates.focus, ...candidates.started].map((t) => t.key))
   const words = query.trim().toLowerCase().split(/\s+/).filter(Boolean)
   return tickets
     .filter(
       (t) =>
         !t.archived &&
         t.status !== 'done' &&
-        !shown.has(t.fileName) &&
+        !shown.has(t.key) &&
         !(t.id && placedIds.has(t.id)) &&
         words.every((w) => t.title.toLowerCase().includes(w))
     )

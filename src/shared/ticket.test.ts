@@ -1,12 +1,14 @@
 import { readFileSync } from 'node:fs'
 import { resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
+import { withKey } from './testing'
 import {
   DEFAULT_FILTER,
   DEFAULT_SORT,
   type ListSort,
   type Ticket,
   UNASSIGNED,
+  asListFilter,
   asListSort,
   collectAssignees,
   collectTags,
@@ -47,7 +49,7 @@ done:
 
 /** 一覧や警告のテスト用に、必要な項目だけ指定してチケットを作る */
 function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
-  return {
+  return withKey({
     fileName: `${partial.id}.md`,
     archived: false,
     fileId: partial.id,
@@ -68,7 +70,7 @@ function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
     modified: null,
     parseError: null,
     ...partial
-  }
+  })
 }
 
 describe('generateId', () => {
@@ -379,6 +381,49 @@ describe('listTickets', () => {
     })
   })
 
+  describe('保存した絞り込みの確かめ（asListFilter）', () => {
+    it('正しい形ならそのまま返し、知らない状態・優先度・フォルダの ID の形・空のタグは除く', () => {
+      const filter = {
+        ...DEFAULT_FILTER,
+        folders: ['personal', 't-0123abcd'],
+        statuses: ['doing', 'todo'],
+        tags: ['仕事'],
+        priorities: [1],
+        assignees: ['高橋', UNASSIGNED],
+        showDone: true
+      }
+      expect(asListFilter(filter)).toEqual({ ...filter, statuses: ['todo', 'doing'] })
+      expect(
+        asListFilter({
+          ...DEFAULT_FILTER,
+          folders: ['personal', '../x', 3],
+          statuses: ['todo', 'later'],
+          tags: ['仕事', ' ', 1, '仕事'],
+          priorities: [2, 5, '1'],
+          assignees: ['高橋', null]
+        })
+      ).toEqual({
+        ...DEFAULT_FILTER,
+        folders: ['personal'],
+        statuses: ['todo'],
+        tags: ['仕事'],
+        priorities: [2],
+        assignees: ['高橋']
+      })
+    })
+
+    it('形が違えば null', () => {
+      expect(asListFilter(null)).toBeNull()
+      expect(asListFilter([])).toBeNull()
+      expect(asListFilter({ ...DEFAULT_FILTER, tags: '仕事' })).toBeNull()
+      expect(asListFilter({ ...DEFAULT_FILTER, showDone: 'yes' })).toBeNull()
+      const missing: Record<string, unknown> = { ...DEFAULT_FILTER }
+      delete missing.showArchived
+      expect(asListFilter(missing)).toBeNull()
+      expect(asListFilter({ ...DEFAULT_FILTER, tags: Array(201).fill('a') })).toBeNull()
+    })
+  })
+
   it('担当者で絞り込む（未割り当ても選べる）', () => {
     const tickets = [
       ticket({ id: 'a', assignee: ['山田'] }),
@@ -449,7 +494,7 @@ describe('findWarnings', () => {
     const b = ticket({ id: '20261018-1356-aaaa', fileName: '20261018-1356-aaaa_copy.md' })
     const warnings = findWarnings([a, b])
     expect(warnings.map((w) => w.kind)).toEqual(['duplicate-id'])
-    expect(warnings[0].fileNames).toHaveLength(2)
+    expect(warnings[0].keys).toHaveLength(2)
   })
 
   it('着手日が期限より後なら警告する', () => {
@@ -471,7 +516,7 @@ describe('findWarnings', () => {
     ]
     const cycles = findWarnings(tickets).filter((w) => w.kind === 'parent-cycle')
     expect(cycles).toHaveLength(1)
-    expect(cycles[0].fileNames.sort()).toEqual(['a.md', 'b.md'])
+    expect(cycles[0].keys.sort()).toEqual(['personal:a.md', 'personal:b.md'])
   })
 
   it('自分自身を親にしていても循環として警告する', () => {

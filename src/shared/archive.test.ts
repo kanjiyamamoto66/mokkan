@@ -1,4 +1,5 @@
 import { describe, expect, it } from 'vitest'
+import { withKey } from './testing'
 import {
   archivePlan,
   bulkArchiveTargets,
@@ -9,7 +10,7 @@ import {
 import { DEFAULT_FILTER, listTickets, type Ticket } from './ticket'
 
 function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
-  return {
+  return withKey({
     fileName: `${partial.archived ? 'archive/' : ''}${partial.id}.md`,
     archived: false,
     fileId: partial.id,
@@ -30,7 +31,7 @@ function ticket(partial: Partial<Ticket> & { id: string }): Ticket {
     modified: null,
     parseError: null,
     ...partial
-  }
+  })
 }
 
 const names = (tickets: Ticket[]): string[] => tickets.map((t) => t.id ?? '').sort()

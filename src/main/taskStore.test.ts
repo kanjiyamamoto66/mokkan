@@ -11,10 +11,11 @@ import {
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import type { AppState } from '../shared/api'
+import { asFolderId, splitFileKey } from '../shared/folder'
+import type { FolderState } from '../shared/api'
 import { findWarnings } from '../shared/ticket'
-import { SAMPLE_TEMPLATES, TaskStore } from './taskStore'
-import { SKILL_NAMES, skillPath } from '../shared/ruleFiles'
+import { TaskStore } from './taskStore'
+import { SKILL_NAMES } from '../shared/ruleFiles'
 
 const template = readFileSync(join(__dirname, '../../templates/TEMPLATE.md'), 'utf8')
 
@@ -35,7 +36,7 @@ describe('TaskStore', () => {
   let tasksDir: string
   let ticketsDir: string
   let store: TaskStore | null
-  let latest: AppState | null
+  let latest: FolderState | null
 
   beforeEach(() => {
     tasksDir = mkdtempSync(join(tmpdir(), 'mokkan-test-'))
@@ -365,9 +366,9 @@ describe('TaskStore', () => {
       await startStore()
       const warnings = findWarnings(latest!.tickets)
       expect(warnings.map((w) => w.kind)).toEqual(['duplicate-id'])
-      expect(warnings[0].fileNames.sort()).toEqual([
-        '20261019-0900-aaaa.md',
-        'archive/20261019-0900-aaaa.md'
+      expect(warnings[0].keys.sort()).toEqual([
+        'personal:20261019-0900-aaaa.md',
+        'personal:archive/20261019-0900-aaaa.md'
       ])
     })
 
@@ -542,6 +543,36 @@ describe('TaskStore', () => {
       const noteKey = 'notes/20261019-1400-m3k8.md'
       const body = '\n## 宿題\n- 見積書を送る\n\n## 文字起こし\n高橋: 見積書を送ります\n'
 
+      it('チームのフォルダでも、キーは一覧にだけ付け、ファイルにはフォルダの ID を書かない', async () => {
+        mkdirSync(notesDir)
+        writeFileSync(
+          join(notesDir, '20261019-1400-m3k8.md'),
+          noteText('20261019-1400-m3k8', '定例', body)
+        )
+        const team = asFolderId('t-0123abcd')
+        store = new TaskStore(tasksDir, (state) => (latest = state), { folderId: team })
+        await store.start()
+        const s = store
+        expect(s.getState().notes.map((n) => [n.folderId, n.key])).toEqual([
+          [team, 't-0123abcd:notes/20261019-1400-m3k8.md']
+        ])
+
+        const base = (await s.readTicket(noteKey))!
+        const result = await s.createTicketFromNote(noteKey, base, '請求書を送る', '山田')
+        if (result.status !== 'created') throw new Error('作れませんでした')
+        await waitFor(() => latest?.tickets.length === 1)
+        expect(latest!.tickets.map((t) => t.key)).toEqual([`t-0123abcd:${result.fileName}`])
+
+        // 書き戻したリンクも、作ったチケットも、フォルダの中のパスだけで書く
+        const written = [
+          readFileSync(join(notesDir, '20261019-1400-m3k8.md'), 'utf8'),
+          readFileSync(join(ticketsDir, result.fileName), 'utf8')
+        ].join('\n')
+        expect(written).toContain(`](../tickets/${result.fileName})`)
+        expect(written).not.toContain('t-0123abcd')
+        expect(written).not.toContain('personal')
+      })
+
       it('source とタグを入れたチケットを作り、宿題に書き戻す', async () => {
         mkdirSync(notesDir)
         writeFileSync(
@@ -681,102 +712,6 @@ describe('TaskStore', () => {
     })
   })
 
-  describe('ルールのファイル', () => {
-    it('原本と同じか・違うか・ないかを調べる（改行が CRLF になっただけなら同じとみなす）', async () => {
-      mkdirSync(ticketsDir)
-      writeFileSync(join(tasksDir, 'RULES.md'), '古いルール\n')
-      writeFileSync(join(tasksDir, 'TEMPLATE.md'), template.replace(/\n/g, '\r\n'))
-      const s = await startStore()
-      expect(await s.checkRuleFiles()).toEqual([
-        { name: 'RULES.md', state: 'different', sample: false },
-        { name: 'TEMPLATE.md', state: 'same', sample: false },
-        { name: 'NOTE_TEMPLATE.md', state: 'missing', sample: false },
-        { name: 'CLAUDE.md', state: 'missing', sample: false },
-        { name: 'AGENTS.md', state: 'missing', sample: false },
-        ...SKILL_NAMES.map((name) => ({ name: skillPath(name), state: 'missing', sample: false })),
-        ...SAMPLE_TEMPLATES.map(({ name }) => ({ name, state: 'missing', sample: true }))
-      ])
-    })
-
-    it('ないものは置き、違うものはごみ箱に移してから原本にする', async () => {
-      mkdirSync(ticketsDir)
-      writeFileSync(join(tasksDir, 'RULES.md'), '古いルール\n')
-      writeFileSync(join(tasksDir, 'TEMPLATE.md'), '自分で直したテンプレート\n')
-      const trashed: string[] = []
-      store = new TaskStore(tasksDir, () => {}, {
-        trash: async (path) => {
-          trashed.push(path)
-          rmSync(path)
-        }
-      })
-      await store.start()
-      const result = await store.updateRuleFiles(['RULES.md', 'CLAUDE.md', 'AGENTS.md'])
-      expect(trashed).toEqual([join(tasksDir, 'RULES.md')])
-      expect(result.map((r) => [r.name, r.state])).toEqual([
-        ['RULES.md', 'same'],
-        ['TEMPLATE.md', 'different'], // 選ばなかったものは変えない
-        ['NOTE_TEMPLATE.md', 'missing'],
-        ['CLAUDE.md', 'same'],
-        ['AGENTS.md', 'same'],
-        // RULES.md を選んだので、skill も一緒に置く
-        ...SKILL_NAMES.map((name) => [skillPath(name), 'same']),
-        ...SAMPLE_TEMPLATES.map(({ name }) => [name, 'missing'])
-      ])
-      expect(readFileSync(join(tasksDir, 'TEMPLATE.md'), 'utf8')).toBe('自分で直したテンプレート\n')
-      expect(readFileSync(join(tasksDir, 'CLAUDE.md'), 'utf8')).toBe(
-        readFileSync(join(__dirname, '../../templates/AI_GUIDE.md'), 'utf8')
-      )
-    })
-
-    it('skill を1つ選んでも、RULES.md とほかの skill を一緒に原本にする', async () => {
-      mkdirSync(ticketsDir)
-      const skill = skillPath('mokkan-tidying-tickets')
-      mkdirSync(join(tasksDir, '.claude', 'skills', 'mokkan-tidying-tickets'), { recursive: true })
-      writeFileSync(join(tasksDir, ...skill.split('/')), '自分で直した手順\n')
-      writeFileSync(join(tasksDir, 'RULES.md'), '古いルール\n')
-      const trashed: string[] = []
-      store = new TaskStore(tasksDir, () => {}, {
-        trash: async (path) => {
-          trashed.push(path)
-          rmSync(path)
-        }
-      })
-      await store.start()
-      const result = await store.updateRuleFiles([skillPath('mokkan-creating-tasks-from-notes')])
-      expect(trashed.sort()).toEqual(
-        [join(tasksDir, 'RULES.md'), join(tasksDir, ...skill.split('/'))].sort()
-      )
-      const states = new Map(result.map((r) => [r.name, r.state]))
-      expect(states.get('RULES.md')).toBe('same')
-      for (const name of SKILL_NAMES) expect(states.get(skillPath(name))).toBe('same')
-      expect(states.get('CLAUDE.md')).toBe('missing') // まとまりの外は選んだものだけ
-    })
-
-    it('ごみ箱に移してから置くまでに同じ名前のファイルが現れたら、分かる文で知らせる', async () => {
-      mkdirSync(ticketsDir)
-      writeFileSync(join(tasksDir, 'RULES.md'), '古いルール\n')
-      store = new TaskStore(tasksDir, () => {}, {
-        trash: async (path) => {
-          rmSync(path)
-          writeFileSync(path, '同期で現れたファイル\n')
-        }
-      })
-      await store.start()
-      await expect(store.updateRuleFiles(['RULES.md'])).rejects.toThrow(
-        'RULES.md を置けませんでした。同じ名前のファイルが外部で作られたので、もう一度確かめてください（元のファイルはごみ箱にあります）'
-      )
-    })
-
-    it('ルールのファイル以外の名前は受け付けない', async () => {
-      mkdirSync(ticketsDir)
-      const s = await startStore()
-      await expect(s.updateRuleFiles(['../secret.md'])).rejects.toThrow(
-        'ルールのファイルではありません'
-      )
-      await expect(s.updateRuleFiles(['RULES.md'])).resolves.toBeDefined() // ないものは置ける
-    })
-  })
-
   it('チケット・ノート・アーカイブをまとめて本文から探し、変わったファイルは読み直す', async () => {
     mkdirSync(ticketsDir)
     mkdirSync(join(tasksDir, 'notes'))
@@ -795,7 +730,7 @@ describe('TaskStore', () => {
     )
     const s = await startStore()
     const keys = async (q: string, includeTranscript = false): Promise<string[]> =>
-      (await s.search(q, { includeTranscript })).map((h) => h.fileName)
+      (await s.search(q, { includeTranscript })).map((h) => splitFileKey(h.key).path)
     expect(await keys('見積')).toEqual(['20261020-0900-aaaa.md', 'archive/20261020-0900-bbbb.md'])
     expect((await keys('見積', true)).sort()).toEqual([
       '20261020-0900-aaaa.md',
@@ -879,6 +814,41 @@ describe('TaskStore', () => {
       )
     })
 
+    it('作成者が自分のものだけ（ownOnly。チームのフォルダ）なら、作成者が空・他の人のものは変えない', async () => {
+      mkdirSync(ticketsDir)
+      mkdirSync(join(tasksDir, 'notes'))
+      writeFileSync(join(ticketsDir, '20261020-0900-aaaa.md'), file('20261020-0900-aaaa', '空の'))
+      writeFileSync(
+        join(ticketsDir, '20261020-0900-bbbb.md'),
+        file('20261020-0900-bbbb', '他の人の', '佐藤')
+      )
+      writeFileSync(
+        join(ticketsDir, '20261020-0900-cccc.md'),
+        file('20261020-0900-cccc', '自分の', '山田')
+      )
+      writeFileSync(
+        join(tasksDir, 'notes', '20261020-0900-dddd.md'),
+        file('20261020-0900-dddd', '空のノート')
+      )
+      const s = await startStore()
+
+      expect(await s.renameUntitledFiles('山田', true)).toBe(1)
+      expect(readdirSync(ticketsDir).sort()).toEqual([
+        '20261020-0900-aaaa.md',
+        '20261020-0900-bbbb.md',
+        '20261020-0900-cccc_自分の.md'
+      ])
+      expect(readdirSync(join(tasksDir, 'notes'))).toEqual(['20261020-0900-dddd.md'])
+    })
+
+    it('作成者が自分のものだけのとき、自分の名前が空なら何も変えない', async () => {
+      mkdirSync(ticketsDir)
+      writeFileSync(join(ticketsDir, '20261020-0900-aaaa.md'), file('20261020-0900-aaaa', '空の'))
+      const s = await startStore()
+      expect(await s.renameUntitledFiles('  ', true)).toBe(0)
+      expect(readdirSync(ticketsDir)).toEqual(['20261020-0900-aaaa.md'])
+    })
+
     it('タイトル部分は40文字まで', async () => {
       mkdirSync(ticketsDir)
       const long = 'あ'.repeat(50)
@@ -887,6 +857,22 @@ describe('TaskStore', () => {
       await s.renameUntitledFiles('')
       expect(readdirSync(ticketsDir)).toEqual([`20261020-0900-aaaa_${'あ'.repeat(40)}.md`])
     })
+  })
+
+  it('メンバーの一覧（MEMBERS.md）を読み込み、外部の変更と競合コピーにも追従する', async () => {
+    mkdirSync(ticketsDir)
+    writeFileSync(join(tasksDir, 'MEMBERS.md'), '---\nmembers: [高橋, 山本]\n---\n\n# メンバー\n')
+    const s = await startStore()
+    expect(s.getState().members).toEqual(['高橋', '山本'])
+
+    writeFileSync(join(tasksDir, 'MEMBERS.md'), '---\nmembers: [高橋, 山本, 佐藤]\n---\n')
+    await waitFor(() => latest?.members?.length === 3)
+
+    writeFileSync(join(tasksDir, 'MEMBERS (1).md'), '---\nmembers: [高橋]\n---\n')
+    await waitFor(() => (latest?.memberFile.conflicts ?? []).includes('MEMBERS (1).md'))
+
+    rmSync(join(tasksDir, 'MEMBERS.md'))
+    await waitFor(() => latest?.members === null)
   })
 
   describe('タグの色（TAGS.md）', () => {
@@ -950,24 +936,79 @@ describe('TaskStore', () => {
     it('ないときは 9:00〜18:00。保存すると routine.md を作り、次からは work の行だけを書き換える', async () => {
       mkdirSync(ticketsDir)
       const s = await startStore()
-      expect(await s.readWorkHours()).toEqual({ start: 540, end: 1080 })
+      expect(await s.days!.readWorkHours()).toEqual({ start: 540, end: 1080 })
 
-      await s.saveWorkHours({ start: 570, end: 1050 })
+      await s.days!.saveWorkHours({ start: 570, end: 1050 })
       const routinePath = join(tasksDir, 'days', 'routine.md')
       expect(readFileSync(routinePath, 'utf8')).toBe(
         '---\nwork: 09:30-17:30\n---\n\n# いつもの予定\n'
       )
-      expect(await s.readWorkHours()).toEqual({ start: 570, end: 1050 })
+      expect(await s.days!.readWorkHours()).toEqual({ start: 570, end: 1050 })
 
       writeFileSync(
         routinePath,
         '---\nwork: 09:30-17:30\n---\n\n# いつもの予定\n\n- weekdays 09:00-09:15 朝会\n'
       )
-      await s.saveWorkHours({ start: 480, end: 1020 })
+      await s.days!.saveWorkHours({ start: 480, end: 1020 })
       expect(readFileSync(routinePath, 'utf8')).toBe(
         '---\nwork: 08:00-17:00\n---\n\n# いつもの予定\n\n- weekdays 09:00-09:15 朝会\n'
       )
       expect(s.getState().days.routine).toBeTypeOf('number')
+    })
+  })
+
+  describe('時間割（days/）', () => {
+    it('外部での日のファイルの追加・変更・削除を、監視から時間割に渡して状態に入れる', async () => {
+      mkdirSync(ticketsDir)
+      mkdirSync(join(tasksDir, 'days'))
+      writeFileSync(join(tasksDir, 'days', '2026-11-29.md'), '---\ndate: 2026-11-29\n---\n')
+      const s = await startStore()
+      expect(Object.keys(s.getState().days)).toEqual(['2026-11-29'])
+
+      const day = join(tasksDir, 'days', '2026-11-30.md')
+      writeFileSync(day, '---\ndate: 2026-11-30\n---\n')
+      await waitFor(() => latest?.days['2026-11-30'] !== undefined)
+      const before = latest!.days['2026-11-30']
+      writeFileSync(day, '---\ndate: 2026-11-30\n---\n\n- 10:00-11:00 資料\n')
+      utimesSync(day, new Date(), new Date(Date.now() + 60_000))
+      await waitFor(() => latest?.days['2026-11-30'] !== before)
+      rmSync(day)
+      await waitFor(() => latest?.days['2026-11-30'] === undefined)
+      // 時間割のファイルは、チケットやノートとしては読まない
+      expect(latest?.tickets).toEqual([])
+    })
+
+    it('チームのフォルダには時間割を付けない（days/ のファイルは読まない）', async () => {
+      mkdirSync(ticketsDir)
+      mkdirSync(join(tasksDir, 'days'))
+      writeFileSync(join(tasksDir, 'days', '2026-11-30.md'), '---\ndate: 2026-11-30\n---\n')
+      store = new TaskStore(tasksDir, (state) => (latest = state), {
+        folderId: asFolderId('t-0123abcd')
+      })
+      await store.start()
+      expect(store.days).toBeNull()
+      expect(store.getState().days).toEqual({})
+      // タグの色はフォルダごとに持つ
+      await store.setTagColor('仕事', 210)
+      expect(store.getState().tagColors).toEqual({ 仕事: 210 })
+    })
+
+    it('フォルダが選ばれていなければ、時間割もタグの色もルールのファイルもない', async () => {
+      const s = new TaskStore(null, () => {})
+      await s.start()
+      expect(s.days).toBeNull()
+      expect(s.getState()).toMatchObject({
+        folderStatus: 'unset',
+        tagColors: {},
+        tagFile: { error: null, conflicts: [] },
+        members: null,
+        memberFile: { error: null, conflicts: [] },
+        days: {}
+      })
+      expect(await s.listTemplates()).toEqual({ tickets: [], notes: [] })
+      await expect(s.setTagColor('仕事', 10)).rejects.toThrow('使える状態ではありません')
+      await expect(s.checkRuleFiles()).rejects.toThrow('選ばれていません')
+      await expect(s.createTicket()).rejects.toThrow('使える状態ではありません')
     })
   })
 })

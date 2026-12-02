@@ -1,5 +1,6 @@
 // チケットとノートの編集画面。上がプロパティフォーム（frontmatter）、下が本文エディタ（Milkdown）
-// ノート（キーが notes/ で始まる）は、プロパティが会議の日・タグ・作成者だけで、アーカイブはない
+// ノート（フォルダの中のパスが notes/ で始まる）は、プロパティが会議の日・タグ・作成者だけで、アーカイブはない
+// 裏方とのやり取り・一覧との突き合わせはキー（fileKey）、リンクの相対パスなどはフォルダの中のパス（fileName）で行う
 //
 // 保存の決まり
 // - 編集していなければ書き込まない
@@ -10,7 +11,8 @@ import type { Editor } from '@milkdown/kit/core'
 import { editorViewCtx } from '@milkdown/kit/core'
 import type { Node as ProseNode } from '@milkdown/kit/prose/model'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
-import type { FromNoteRequest, RepeatResult } from '../../../shared/api'
+import type { FromNoteRequest, KeyMoves, RepeatResult } from '../../../shared/api'
+import { splitFileKey, type FileKey } from '../../../shared/folder'
 import { archivePlan, deleteTargets } from '../../../shared/archive'
 import { canPreserveBlocks, mergeBody } from '../../../shared/body'
 import {
@@ -21,8 +23,20 @@ import {
   type FieldKey,
   type FieldUpdates
 } from '../../../shared/frontmatter'
-import { linkCandidates, relativeLinkPath, type LinkTarget } from '../../../shared/links'
+import {
+  encodeLinkPath,
+  findById,
+  linkCandidates,
+  relativeLinkPath,
+  type LinkTarget
+} from '../../../shared/links'
 import { hasHomeworkHeading, isNoteKey, parseNote, type Note } from '../../../shared/note'
+import {
+  findLinkedNoteFile,
+  noteFileIndex,
+  type NoteFile,
+  type NoteFileIndex
+} from '../../../shared/noteFile'
 import type { TagColors } from '../../../shared/tagColor'
 import {
   formatDate,
@@ -32,8 +46,14 @@ import {
   type Ticket
 } from '../../../shared/ticket'
 import { selectFirstMatch } from '../editor/findText'
-import { refreshIdLinks } from '../editor/idLinks'
-import { insertLink, type LinkQuery, type LinkSuggestOptions } from '../editor/linkSuggest'
+import { refreshIdLinks, type NoteFileLink } from '../editor/idLinks'
+import {
+  insertLink,
+  insertPlainText,
+  type LinkQuery,
+  type LinkSuggestOptions
+} from '../editor/linkSuggest'
+import type { FolderLooks } from '../folderStyle'
 import { createMarkdownEditor, getMarkdown, startWithTitle } from '../editor/markdown'
 import {
   EMPTY_TOOLBAR_STATE,
@@ -57,16 +77,23 @@ import { backLabel as backKeyLabel } from '../keys'
 const SAVE_DELAY_MS = 600
 
 interface Props {
-  fileName: string
+  /** 開いているチケット・ノートのキー */
+  fileKey: FileKey
   /** このアプリで作ったばかりのチケットか（空のまま閉じたら削除する） */
   isNew: boolean
   tickets: Ticket[]
   notes: Note[]
+  /** notes/ の下の資料（md 以外のファイル。開いているすべてのフォルダ）。本文の資料へのリンクを開くのに使う */
+  noteFiles: NoteFile[]
   /** notes/ の下のフォルダ（ノートを移す先の候補） */
   noteFolders: string[]
+  /** 開いているファイルのフォルダのメンバーの一覧（MEMBERS.md）。なければ null（担当者・作成者の候補はこれまでの名前） */
+  members: string[] | null
   /** タグの色（TAGS.md） */
   tagColors: TagColors
-  onOpen: (fileName: string) => void
+  /** フォルダの表示名と色。フォルダが1つだけなら null（ほかのフォルダの印を出さない） */
+  folderLooks: FolderLooks | null
+  onOpen: (key: FileKey) => void
   /** そのタグで絞り込んだチケットの一覧に切り替える（入口のノートの「一覧で見る」） */
   onShowTag: (tag: string) => void
   /** 直前に開いていたチケットやノートに戻る。戻る先がなければ undefined */
@@ -75,10 +102,20 @@ interface Props {
   backLabel?: string
   onClose: () => void
   /** アーカイブ・戻す・ノートを別のフォルダに移すでファイルを移したとき（元のキー → 移した後のキー） */
-  onMoved: (moved: Record<string, string>) => void
+  onMoved: (moved: KeyMoves) => void
   /** 検索の結果から開いたとき、本文で探して選ぶ語（nonce が変わるたびに探し直す） */
   jump?: { term: string; nonce: number }
 }
+
+/**
+ * 資料の名前の大文字・小文字を区別しない OS か（Windows・Mac。Linux だけが区別する）。
+ * 裏方の点検（TaskStore.lint）と同じ決まりで、本文の資料へのリンクを探す
+ */
+const IGNORE_CASE =
+  typeof navigator === 'undefined' || !/Linux/i.test(navigator.platform || navigator.userAgent)
+
+/** 資料の一覧を受け取る前の、空の索引 */
+const EMPTY_NOTE_FILE_INDEX: NoteFileIndex = { ignoreCase: IGNORE_CASE, byKey: new Map() }
 
 type Notice =
   { kind: 'conflict'; text: string } | { kind: 'missing' } | { kind: 'error'; message: string }
@@ -103,12 +140,15 @@ function bodyOf(text: string): string {
 }
 
 function TicketEditor({
-  fileName,
+  fileKey,
   isNew,
   tickets,
   notes,
+  noteFiles,
   noteFolders,
+  members,
   tagColors,
+  folderLooks,
   onOpen,
   onShowTag,
   onBack,
@@ -117,6 +157,8 @@ function TicketEditor({
   onMoved,
   jump
 }: Props): React.JSX.Element {
+  // フォルダの ID と、フォルダの中のパス（リンクの相対パス・ノートかの判定・ヘッダーの表示に使う）
+  const { folder: folderId, path: fileName } = splitFileKey(fileKey)
   const isNote = isNoteKey(fileName)
   const order = isNote ? NOTE_FIELD_ORDER : FIELD_ORDER
   const [ticket, setTicket] = useState<Ticket | null>(null)
@@ -157,19 +199,43 @@ function TicketEditor({
     if (editor && jump) selectFirstMatch(editor, jump.term)
   }, [jump])
 
-  // 本文の中の ID に付けるタイトルと、開く先（エディタは作り直さずに、印だけ付け直す）
-  const linksRef = useRef(new Map<string, { title: string; fileName: string }>())
+  // 本文の中の ID に付けるタイトルと、開く先（エディタは作り直さずに、印だけ付け直す）。
+  // ID は開いているすべてのフォルダから探し、同じ ID がいくつかあればこのファイルと同じフォルダのものを選ぶ
+  const linksRef = useRef<Array<Ticket | Note>>([])
+  // 本文の資料へのリンクを探す索引。このファイルと同じ mokkan のフォルダの資料だけで、資料の一覧が変わったときに作り直す
+  // （印は本文を1文字打つたびに付け直すので、リンクごとに一覧をたどらないようにする）
+  const noteFilesRef = useRef<NoteFileIndex>(EMPTY_NOTE_FILE_INDEX)
+  const looksRef = useRef(folderLooks)
   const onOpenRef = useRef(onOpen)
   useEffect(() => {
     onOpenRef.current = onOpen
-    linksRef.current = new Map(
-      [...tickets, ...notes].flatMap((f) =>
-        f.id ? [[f.id, { title: f.title, fileName: f.fileName }] as const] : []
-      )
-    )
+    linksRef.current = [...tickets, ...notes]
+    noteFilesRef.current = noteFileIndex(noteFiles, folderId, IGNORE_CASE)
+    looksRef.current = folderLooks
     const editor = editorRef.current
     if (editor) editor.action((ctx) => refreshIdLinks(ctx.get(editorViewCtx)))
-  }, [tickets, notes, onOpen])
+  }, [tickets, notes, noteFiles, folderId, folderLooks, onOpen])
+  /**
+   * 本文の資料へのリンク（`[見積書](見積書.pdf)`）の行き先。このファイルと同じ mokkan のフォルダの notes/ の下だけを探す
+   * （チームのフォルダのノートのリンクで、個人のフォルダの同じ名前のファイルを開かないように）
+   */
+  const noteFileOf = useCallback(
+    (href: string): NoteFileLink | null => {
+      const found = findLinkedNoteFile(noteFilesRef.current, fileName, href)
+      return found && { name: found.name, key: found.file?.key ?? null }
+    },
+    [fileName]
+  )
+  /** 本文の ID のタイトル。ほかのフォルダのものは、フォルダの表示名を添える */
+  const titleOfId = useCallback(
+    (id: string): string | undefined => {
+      const target = findById(linksRef.current, id, folderId)
+      if (!target) return undefined
+      const other = target.folderId !== folderId ? looksRef.current?.get(target.folderId) : null
+      return other ? `${target.title || '（タイトルなし）'}（${other.label}）` : target.title
+    },
+    [folderId]
+  )
 
   // ---- 本文で `[[` と打ったときのリンクの候補 ----
   const [suggest, setSuggest] = useState<{
@@ -177,9 +243,20 @@ function TicketEditor({
     position: { left: number; top: number }
   } | null>(null)
   const [suggestActive, setSuggestActive] = useState(0)
+  // 候補は開いているすべてのフォルダから出す。md のリンク（相対パス）を書くのは同じフォルダのものだけで、
+  // ほかのフォルダのものは ID の文字を入れる（フォルダをまたぐ md のリンクは書かない）
+  // プロパティ（親チケット・子チケット・元のノート・名前とタグの候補・プロジェクトのチケット）は、
+  // このファイルと同じフォルダのものだけで作る（どのフォルダも完結した tasks/ で、親子や元のノートはフォルダをまたがない）
+  const folderTickets = useMemo(
+    () => tickets.filter((t) => t.folderId === folderId),
+    [tickets, folderId]
+  )
+  const folderNotes = useMemo(() => notes.filter((n) => n.folderId === folderId), [notes, folderId])
   const linkTargets = useMemo<LinkTarget[]>(
     () =>
       [...tickets, ...notes].map((f) => ({
+        key: f.key,
+        folderId: f.folderId,
         fileName: f.fileName,
         id: f.id,
         title: f.title,
@@ -188,8 +265,8 @@ function TicketEditor({
     [tickets, notes]
   )
   const candidates = useMemo(
-    () => (suggest ? linkCandidates(suggest.query.query, linkTargets, fileName) : []),
-    [suggest, linkTargets, fileName]
+    () => (suggest ? linkCandidates(suggest.query.query, linkTargets, fileKey) : []),
+    [suggest, linkTargets, fileKey]
   )
   // エディタのプラグインは作ったときの関数を持ち続けるので、最新の値は ref で渡す
   const suggestRef = useRef(suggest)
@@ -203,23 +280,33 @@ function TicketEditor({
   /** Esc で閉じた `[[` の位置（打ち直すまで出さない） */
   const dismissedSuggestRef = useRef<number | null>(null)
 
-  /** 候補を選んだら、`[[…` を `[タイトル](相対パス)` のリンクに置き換える */
+  /**
+   * 候補を選んだら、`[[…` を `[タイトル](相対パス)` のリンクに置き換える。
+   * ほかのフォルダのものは ID の文字にする（アプリは ID で探して開き、横にタイトルを出す）
+   */
   const pickLink = useCallback(
     (item: LinkTarget) => {
       const editor = editorRef.current
       const current = suggestRef.current
-      if (!editor || !current) return
-      editor.action((ctx) =>
-        insertLink(
-          ctx.get(editorViewCtx),
-          current.query,
-          item.title || item.id || '',
-          relativeLinkPath(fileName, item.fileName)
-        )
-      )
+      if (!editor || !current || !item.id) return
+      const id = item.id
+      editor.action((ctx) => {
+        const view = ctx.get(editorViewCtx)
+        if (item.folderId === folderId) {
+          insertLink(
+            view,
+            current.query,
+            item.title || id,
+            // ファイル名の # などは書き換えて入れる（encodeLinkPath）
+            encodeLinkPath(relativeLinkPath(fileName, item.fileName))
+          )
+        } else {
+          insertPlainText(view, current.query, id)
+        }
+      })
       setSuggest(null)
     },
-    [fileName]
+    [fileName, folderId]
   )
   const pickLinkRef = useRef(pickLink)
   useEffect(() => {
@@ -266,10 +353,10 @@ function TicketEditor({
   /** ファイルの中身を読み取って、フォームに出す */
   const showParsed = useCallback(
     (text: string): void => {
-      if (isNote) setNote(parseNote(fileName, text))
-      else setTicket(parseTicket(fileName, text))
+      if (isNote) setNote(parseNote(fileName, text, folderId))
+      else setTicket(parseTicket(fileName, text, folderId))
     },
-    [fileName, isNote]
+    [fileName, folderId, isNote]
   )
 
   /** 今の編集内容からファイル全体を組み立てる */
@@ -306,7 +393,7 @@ function TicketEditor({
         }
         setSaving(true)
         try {
-          const result = await window.api.saveTicket(fileName, base, text, force)
+          const result = await window.api.saveTicket(fileKey, base, text, force)
           if (result.status === 'saved') {
             baseRef.current = result.text
             conflictRef.current = false
@@ -348,7 +435,7 @@ function TicketEditor({
       chainRef.current = chainRef.current.then(run, run)
       return chainRef.current
     },
-    [compose, fileName, order, showParsed]
+    [compose, fileKey, order, showParsed]
   )
 
   const scheduleSave = useCallback(() => {
@@ -365,8 +452,8 @@ function TicketEditor({
 
     void (async () => {
       // 同じチケットを閉じてすぐ開き直したときは、前の保存が終わってから読む（古い内容を基準にしないため）
-      await pendingSaves.get(fileName)
-      const text = await window.api.readTicket(fileName)
+      await pendingSaves.get(fileKey)
+      const text = await window.api.readTicket(fileKey)
       if (cancelled) return
       if (text === null) {
         setNotice({ kind: 'missing' })
@@ -395,11 +482,13 @@ function TicketEditor({
         },
         linkSuggest: linkSuggestOptions.current,
         idLinks: {
-          titleOf: (id) => linksRef.current.get(id)?.title,
+          titleOf: titleOfId,
           open: (id) => {
-            const target = linksRef.current.get(id)
-            if (target) onOpenRef.current(target.fileName)
-          }
+            const target = findById(linksRef.current, id, folderId)
+            if (target) onOpenRef.current(target.key)
+          },
+          noteFileOf,
+          openFile: (key) => onOpenRef.current(key as FileKey)
         }
       })
       if (cancelled) {
@@ -421,14 +510,14 @@ function TicketEditor({
       editorRef.current = null
       void editor?.destroy()
     }
-  }, [fileName, isNew, reloadKey, scheduleSave, showParsed])
+  }, [fileKey, folderId, isNew, reloadKey, scheduleSave, showParsed, titleOfId, noteFileOf])
 
   // 閉じるとき（別のチケットに切り替えたときも）は、残っている編集を保存する
   useEffect(() => {
     return () => {
-      pendingSaves.set(fileName, save())
+      pendingSaves.set(fileKey, save())
     }
-  }, [fileName, save])
+  }, [fileKey, save])
 
   // 外部（AI・他のエディタ・同期サービス）の変更に追従する
   useEffect(() => {
@@ -437,7 +526,7 @@ function TicketEditor({
       await chainRef.current
       const base = baseRef.current
       if (base === null) return
-      const text = await window.api.readTicket(fileName)
+      const text = await window.api.readTicket(fileKey)
       if (cancelled || baseRef.current !== base) return
       if (text === null) {
         setNotice({ kind: 'missing' })
@@ -454,7 +543,7 @@ function TicketEditor({
     return () => {
       cancelled = true
     }
-  }, [tickets, notes, fileName])
+  }, [tickets, notes, fileKey])
 
   /**
    * 繰り返しのチケットを完了にしたら、保存してから次回分を作る（RULES.md「完了にするとき」）
@@ -467,12 +556,12 @@ function TicketEditor({
       return
     }
     try {
-      const result = await window.api.createNextRepeat(fileName)
+      const result = await window.api.createNextRepeat(fileKey)
       if (result.status !== 'none') setRepeatNotice(result)
     } catch (error) {
       setNotice({ kind: 'error', message: `次回分を作れませんでした：${(error as Error).message}` })
     }
-  }, [fileName, save])
+  }, [fileName, fileKey, save])
 
   /**
    * ノートからチケットを起こし、ノートの「宿題」に書き戻してから、そのチケットを開く
@@ -489,7 +578,7 @@ function TicketEditor({
     const base = baseRef.current
     if (conflictRef.current || base === null) return '保存できていないので、作れませんでした'
     try {
-      const result = await window.api.createTicketFromNote(fileName, base, title, request)
+      const result = await window.api.createTicketFromNote(fileKey, base, title, request)
       if (result.status === 'conflict') {
         conflictRef.current = true
         setNotice({ kind: 'conflict', text: result.text })
@@ -502,7 +591,7 @@ function TicketEditor({
       // 書き戻した内容を新しい基準にしてから、作ったチケットを開く
       baseRef.current = result.noteText
       bodyRef.current = { ...bodyRef.current, edited: null }
-      if (open) onOpen(result.fileName)
+      if (open) onOpen(result.key)
       return null
     } catch (error) {
       return (error as Error).message.replace(
@@ -551,7 +640,7 @@ function TicketEditor({
     await save()
     if (conflictRef.current) return
     try {
-      onMoved(await window.api.moveNote(fileName, folder))
+      onMoved(await window.api.moveNote(fileKey, folder))
     } catch (error) {
       setNotice({ kind: 'error', message: `移せませんでした：${(error as Error).message}` })
     }
@@ -578,9 +667,9 @@ function TicketEditor({
         scheduleSave()
         return
       }
-      const before = parseTicket(fileName, applyFields(base, fieldsRef.current, order))
+      const before = parseTicket(fileName, applyFields(base, fieldsRef.current, order), folderId)
       fieldsRef.current = { ...fieldsRef.current, ...updates }
-      const after = parseTicket(fileName, applyFields(base, fieldsRef.current, order))
+      const after = parseTicket(fileName, applyFields(base, fieldsRef.current, order), folderId)
       setTicket(after)
       if (before.status !== 'done' && after.status === 'done' && after.repeat) {
         void createNextRepeat()
@@ -588,7 +677,7 @@ function TicketEditor({
         scheduleSave()
       }
     },
-    [fileName, isNote, order, showParsed, scheduleSave, createNextRepeat]
+    [fileName, folderId, isNote, order, showParsed, scheduleSave, createNextRepeat]
   )
 
   /** チェックボックスの部分をクリックしたら、完了・未完了を切り替える */
@@ -636,7 +725,7 @@ function TicketEditor({
   }
 
   /** 裏方の一覧にあるこのチケット（アーカイブしているか・子孫を調べるのに使う） */
-  const stored = tickets.find((t) => t.fileName === fileName) ?? null
+  const stored = tickets.find((t) => t.key === fileKey) ?? null
 
   /** アーカイブ（tasks/archive/ に移す）。完了していて、未完了の子孫がないときだけ */
   const archive = async (): Promise<void> => {
@@ -653,7 +742,7 @@ function TicketEditor({
     await save()
     if (conflictRef.current) return
     try {
-      onMoved(await window.api.archiveTicket(fileName))
+      onMoved(await window.api.archiveTicket(fileKey))
     } catch (error) {
       setNotice({
         kind: 'error',
@@ -667,7 +756,7 @@ function TicketEditor({
     await save()
     if (conflictRef.current) return
     try {
-      onMoved(await window.api.restoreTicket(fileName))
+      onMoved(await window.api.restoreTicket(fileKey))
     } catch (error) {
       setNotice({ kind: 'error', message: `戻せませんでした：${(error as Error).message}` })
     }
@@ -677,7 +766,7 @@ function TicketEditor({
   const remove = async (): Promise<void> => {
     let message: string
     if (isNote) {
-      if (!notes.some((n) => n.fileName === fileName)) return
+      if (!notes.some((n) => n.key === fileKey)) return
       message =
         'このノートをごみ箱に移します。このノートから起こしたチケットは残ります。よろしいですか？'
     } else {
@@ -692,7 +781,7 @@ function TicketEditor({
     bodyRef.current = { ...bodyRef.current, edited: null }
     fieldsRef.current = {}
     try {
-      await window.api.deleteTicket(fileName)
+      await window.api.deleteTicket(fileKey)
       onClose()
     } catch (error) {
       setNotice({ kind: 'error', message: `削除できませんでした：${(error as Error).message}` })
@@ -741,7 +830,7 @@ function TicketEditor({
         <button className="ghost danger" onClick={() => void remove()} title="ごみ箱に移す">
           削除
         </button>
-        <button className="ghost" onClick={() => void window.api.openExternal(fileName)}>
+        <button className="ghost" onClick={() => void window.api.openExternal(fileKey)}>
           外部のエディタで開く
         </button>
         <button className="ghost" onClick={onClose} title="閉じる">
@@ -757,7 +846,7 @@ function TicketEditor({
           <div className="actions">
             <button onClick={loadExternal}>外部の変更を読み込む（自分の変更は捨てる）</button>
             <button onClick={keepMine}>自分の変更で上書きする</button>
-            <button className="ghost" onClick={() => void window.api.openExternal(fileName)}>
+            <button className="ghost" onClick={() => void window.api.openExternal(fileKey)}>
               外部の内容を見る
             </button>
           </div>
@@ -782,7 +871,7 @@ function TicketEditor({
             {repeatNotice.status === 'created'
               ? `繰り返しの次回分を作りました（${repeatNotice.due ? `期限 ${repeatNotice.due}` : `着手 ${repeatNotice.start}`}）。`
               : '繰り返しの次回分は、すでに作ってあります。'}
-            <button className="link" onClick={() => onOpen(repeatNotice.fileName)}>
+            <button className="link" onClick={() => onOpen(repeatNotice.key)}>
               次回分を開く
             </button>
           </p>
@@ -804,8 +893,9 @@ function TicketEditor({
         <PropertyForm
           disabled={!hasFrontmatter}
           ticket={ticket}
-          tickets={tickets}
-          notes={notes}
+          tickets={folderTickets}
+          notes={folderNotes}
+          members={members}
           today={formatDate(new Date())}
           tagColors={tagColors}
           onChange={changeFields}
@@ -816,8 +906,10 @@ function TicketEditor({
         <NoteProperties
           disabled={!hasFrontmatter}
           note={note}
-          notes={notes}
-          tickets={tickets}
+          notes={folderNotes}
+          tickets={folderTickets}
+          members={members}
+          folderLabel={folderLooks?.get(folderId)?.label ?? null}
           tagColors={tagColors}
           onChange={changeFields}
           onOpen={onOpen}
@@ -832,14 +924,20 @@ function TicketEditor({
       {note && isNote && (
         <ProjectTickets
           note={note}
-          tickets={tickets}
+          tickets={folderTickets}
           today={formatDate(new Date())}
           onOpen={onOpen}
           onShowTag={onShowTag}
         />
       )}
       {(ticket || note) && (
-        <Backlinks fileName={fileName} isNote={isNote} stamp={linkTargets} onOpen={onOpen} />
+        <Backlinks
+          fileKey={fileKey}
+          isNote={isNote}
+          stamp={linkTargets}
+          folderLooks={folderLooks}
+          onOpen={onOpen}
+        />
       )}
       <EditorToolbar
         state={toolbar}
@@ -851,6 +949,8 @@ function TicketEditor({
       <div className="body-editor" ref={rootRef} onMouseDown={onEditorMouseDown} />
       {suggest && (
         <LinkSuggestList
+          folderId={folderId}
+          folderLooks={folderLooks}
           items={candidates}
           active={suggestActive}
           position={suggest.position}

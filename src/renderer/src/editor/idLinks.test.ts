@@ -3,7 +3,7 @@
 
 import { editorViewCtx, type Editor } from '@milkdown/kit/core'
 import { afterEach, describe, expect, it } from 'vitest'
-import { findIds } from './idLinks'
+import { findIds, type NoteFileLink } from './idLinks'
 import { createMarkdownEditor, getMarkdown } from './markdown'
 
 describe('findIds', () => {
@@ -31,11 +31,21 @@ describe('ID の印', () => {
 
   const openedIds: string[] = []
   const openedUrls: string[] = []
+  const openedFiles: string[] = []
 
   afterEach(() => {
     openedIds.length = 0
     openedUrls.length = 0
+    openedFiles.length = 0
   })
+
+  /** 資料へのリンクの行き先（見積書.pdf は一覧にあり、旧版.pdf は一覧にない。ほかは資料へのリンクでない） */
+  const noteFileOf = (href: string): NoteFileLink | null =>
+    href === '見積書.pdf'
+      ? { name: '見積書.pdf', key: 'personal:notes/見積書.pdf' }
+      : href === '旧版.pdf'
+        ? { name: '旧版.pdf', key: null }
+        : null
 
   async function open(markdown: string, titles: Record<string, string>): Promise<HTMLElement> {
     const root = document.createElement('div')
@@ -46,7 +56,9 @@ describe('ID の印', () => {
       idLinks: {
         titleOf: (id) => titles[id],
         open: (id) => openedIds.push(id),
-        openUrl: (url) => openedUrls.push(url)
+        openUrl: (url) => openedUrls.push(url),
+        noteFileOf,
+        openFile: (key) => openedFiles.push(key)
       }
     })
     editors.push(editor)
@@ -96,6 +108,25 @@ describe('ID の印', () => {
     })
     clickOn(root, '定例', { ctrlKey: true })
     expect(openedIds).toEqual(['20261015-1400-mt01'])
+    expect(openedUrls).toEqual([])
+  })
+
+  it('資料へのリンクは、一覧にあれば Ctrl+クリックで資料の欄を開き、なければ「見つからないリンク先」の印にする', async () => {
+    const root = await open('[見積書](見積書.pdf) と [旧版](旧版.pdf) と [ほか](ほか.txt)\n', {})
+    const links = [...root.querySelectorAll('.file-link')]
+    expect(
+      links.map((l) => [l.textContent, l.classList.contains('unknown'), l.getAttribute('title')])
+    ).toEqual([
+      ['見積書', false, '見積書.pdf（Ctrl+クリックで開く）'],
+      ['旧版', true, '見つからないリンク先（旧版.pdf）']
+    ])
+    clickOn(root, '見積書', {})
+    expect(openedFiles).toEqual([])
+    clickOn(root, '見積書', { ctrlKey: true })
+    clickOn(root, '旧版', { ctrlKey: true })
+    clickOn(root, 'ほか', { ctrlKey: true })
+    expect(openedFiles).toEqual(['personal:notes/見積書.pdf'])
+    expect(openedIds).toEqual([])
     expect(openedUrls).toEqual([])
   })
 

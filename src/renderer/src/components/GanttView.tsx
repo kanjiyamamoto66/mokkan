@@ -6,6 +6,7 @@
 // - 日付のない行：仮の日付を入れ、その行の棒だけを CSS で隠す
 // 名前の列は自前で描く（字下げは4段まで、深い階層は経路を表示、警告の印、祖先を薄く）
 
+import { splitFileKey, type FileKey } from '../../../shared/folder'
 import { Gantt, Willow, WillowDark, type IApi, type ITask } from '@svar-ui/react-gantt'
 import '@svar-ui/react-gantt/all.css'
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
@@ -15,13 +16,15 @@ import { formatDate, type Status } from '../../../shared/ticket'
 import { tagStyle } from '../tagStyle'
 import { PRIORITY_LABELS, STATUS_LABELS } from '../labels'
 import { useDarkMode } from '../useDarkMode'
+import FolderBadge from './FolderBadge'
+import type { FolderLooks } from '../folderStyle'
 import Legend from './Legend'
 
 interface Props {
   rows: GanttRow[]
   grouping: GanttGrouping
   today: string
-  selected: string | null
+  selected: FileKey | null
   /** 編集画面を横に開いていて幅が狭いとき。グリッドを細くして期間の列を隠す */
   compact: boolean
   /** タグの色（TAGS.md）。選んでいないタグは名前から決める */
@@ -30,8 +33,10 @@ interface Props {
   tags: string[]
   /** 「◯◯ごと」でまとめられるキー（チケットのタグのキー。ノートだけにあるキーは含めない） */
   groupKeys: string[]
+  /** どのフォルダのものかの印（フォルダが1つだけなら null） */
+  folderLooks: FolderLooks | null
   onGroupingChange: (grouping: GanttGrouping) => void
-  onOpen: (fileName: string) => void
+  onOpen: (key: FileKey) => void
 }
 
 /** SVAR は幅がこれ以下だと、グリッドか棒のどちらか一方だけを表示する */
@@ -74,6 +79,7 @@ function GanttView({
   tagColors,
   tags,
   groupKeys,
+  folderLooks,
   onGroupingChange,
   onOpen
 }: Props): React.JSX.Element {
@@ -138,13 +144,13 @@ function GanttView({
     }
     for (const r of rows) {
       if (r.kind === 'nodate') add('display:none', r.key)
-      if (r.fileName) add(barStatusStyle(r.status), r.key)
+      if (r.fileKey) add(barStatusStyle(r.status), r.key)
       // タグごとの見出しのまとめ棒は、そのタグの色にする（チケットの棒の塗りは状態のまま）
-      if (!r.fileName && r.tag)
+      if (!r.fileKey && r.tag)
         add(`--tag-h:${tagHue(r.tag, tagColors)};--bar-bg:var(--tag-bar)`, r.key)
       if (r.overdue) add('--bar-ring:var(--danger)', r.key)
       if (r.faded) add('opacity:0.35', r.key)
-      if (r.fileName && r.fileName === selected) add(SELECTED_BAR_STYLE, r.key)
+      if (r.fileKey && r.fileKey === selected) add(SELECTED_BAR_STYLE, r.key)
     }
     return [...groups].map(([body, keys]) => `${selector(keys)}{${body}}`).join('\n')
   }, [rows, selected, tagColors])
@@ -166,9 +172,9 @@ function GanttView({
           className={[
             'mk-name',
             r.faded ? 'faded' : '',
-            r.fileName ? '' : 'group',
+            r.fileKey ? '' : 'group',
             // 完了は灰色＋取り消し線（棒と同じ）。条件に合わない祖先（faded）は薄くするだけなので見分けられる
-            r.fileName && r.status === 'done' ? 'done' : '',
+            r.fileKey && r.status === 'done' ? 'done' : '',
             r.tag ? 'tag-colored' : ''
           ].join(' ')}
           style={{
@@ -193,7 +199,7 @@ function GanttView({
           ) : (
             <span className="mk-toggle-space" />
           )}
-          {r.fileName && (
+          {r.fileKey && (
             <span
               className={`priority-dot p${r.priority}`}
               title={`優先度 ${PRIORITY_LABELS[r.priority]}`}
@@ -204,10 +210,11 @@ function GanttView({
               !
             </span>
           )}
+          {r.fileKey && <FolderBadge folder={splitFileKey(r.fileKey).folder} looks={folderLooks} />}
           <span className={r.title ? 'mk-title' : 'mk-title untitled'}>
             {r.title || '（タイトルなし）'}
           </span>
-          {r.status && r.fileName && r.status !== 'todo' && (
+          {r.status && r.fileKey && r.status !== 'todo' && (
             <span className={`mk-status ${r.status}`}>{STATUS_LABELS[r.status]}</span>
           )}
           {r.warning && (
@@ -218,7 +225,7 @@ function GanttView({
         </div>
       )
     },
-    [byKey, toggle, tagColors]
+    [byKey, toggle, tagColors, folderLooks]
   )
 
   const SpanCell = useCallback(
@@ -257,7 +264,7 @@ function GanttView({
   )
 
   const selectedKeys = useMemo(
-    () => rows.filter((r) => r.fileName && r.fileName === selected).map((r) => r.key),
+    () => rows.filter((r) => r.fileKey && r.fileKey === selected).map((r) => r.key),
     [rows, selected]
   )
 
@@ -318,7 +325,7 @@ function GanttView({
             }}
             onSelectTask={(ev: { id: string | number }) => {
               const r = byKey.get(String(ev.id))
-              if (r?.fileName) onOpen(r.fileName)
+              if (r?.fileKey) onOpen(r.fileKey)
             }}
           />
         </Theme>

@@ -2,12 +2,15 @@
 
 import type { AiService } from './aiService'
 import type { DayEdit, WorkHours } from './day'
+import type { FileKey, FolderId } from './folder'
+import type { FolderInfo, FolderLookPatch } from './folders'
 import type { Backlink, LintItem } from './lint'
 import type { Note } from './note'
+import type { NoteFile } from './noteFile'
 import type { PaneView, PaneWidths } from './paneWidth'
 import type { SearchHit, SearchOptions } from './search'
 import type { TagColors } from './tagColor'
-import type { ListSort, Ticket } from './ticket'
+import type { ListFilter, ListSort, Ticket } from './ticket'
 
 /**
  * tasks/ フォルダの状態
@@ -18,7 +21,8 @@ import type { ListSort, Ticket } from './ticket'
  */
 export type FolderStatus = 'unset' | 'missing' | 'not-initialized' | 'ready'
 
-export interface AppState {
+/** 1つのフォルダ（tasks/）の状態（TaskStore が作る。FolderRegistry が合わせて AppState にする） */
+export interface FolderState {
   tasksDir: string | null
   folderStatus: FolderStatus
   tickets: Ticket[]
@@ -26,22 +30,63 @@ export interface AppState {
   notes: Note[]
   /** tasks/notes/ の下のフォルダ（`案件A`・`案件A/定例` など。空のフォルダも含む。名前の順） */
   noteFolders: string[]
+  /** tasks/notes/ の下の md 以外のファイル（隠しファイルと一時ファイルを除く。中身は読まない） */
+  noteFiles: NoteFile[]
   /** tasks/TAGS.md に書いたタグの色（タグ → 色相）。選んでいないタグは入らない */
   tagColors: TagColors
   /** TAGS.md の確認が必要なこと（読めない理由と、同期サービスの競合コピーのファイル名） */
   tagFile: { error: string | null; conflicts: string[] }
+  /** tasks/MEMBERS.md のメンバーの名前（書いた順）。ファイルがない・名前がなければ null（一覧を使わない） */
+  members: string[] | null
+  /** MEMBERS.md の確認が必要なこと（読めない理由と、同期サービスの競合コピーのファイル名） */
+  memberFile: { error: string | null; conflicts: string[] }
   /** 起動時に、ID だけのファイル名に見出しを付け足した件数 */
   renamedOnStart: number
   /**
    * tasks/days/ の時間割のファイル（日付か 'routine'）と更新日時（ミリ秒）。中身は readDay で読む
-   * （更新日時が変わったら、開いている時間割を読み直す）
+   * （更新日時が変わったら、開いている時間割を読み直す）。個人のフォルダだけ（ほかは空）
    */
   days: Record<string, number>
 }
 
-export interface CreateResult {
+/** 画面に送る状態。開いているフォルダをすべて合わせたもの */
+export interface AppState {
+  /** 開いているフォルダ（個人のフォルダが先頭、チームのフォルダは設定の順） */
+  folders: FolderInfo[]
+  /** 個人のフォルダの場所と状態（使えなければ、フォルダを選ぶ・準備する画面を出す） */
+  tasksDir: string | null
+  folderStatus: FolderStatus
+  /** すべてのフォルダのチケット（Ticket.folderId でフォルダを見分ける） */
+  tickets: Ticket[]
+  /** すべてのフォルダのノート */
+  notes: Note[]
+  /** すべてのフォルダの notes/ の下の md 以外のファイル */
+  noteFiles: NoteFile[]
+  /** 個人のフォルダの notes/ の下のフォルダ（時間割の議事メモの作る先。フォルダごとのものは folders[].noteFolders） */
+  noteFolders: string[]
+  /** タグの色。個人のフォルダの TAGS.md を優先し、なければチームのフォルダの色（mergeTagColors） */
+  tagColors: TagColors
+  /** 起動時に、ID だけのファイル名に見出しを付け足した件数（すべてのフォルダの合計） */
+  renamedOnStart: number
+  /** 個人のフォルダの時間割のファイルと更新日時 */
+  days: Record<string, number>
+}
+
+/** 画面と裏方の間で、作ったり移したりしたファイルを指す形（キー） */
+export interface KeyRef {
+  key: FileKey
+}
+
+/** 裏方の中（TaskStore）で、ファイルを指す形（フォルダの中のパス）。IPC に出す前に KeyRef に変える */
+export interface PathRef {
   fileName: string
 }
+
+/** 作ったファイルのキー */
+export type CreateResult = KeyRef
+
+/** 移した（アーカイブ・戻す・ノートの移動）ファイルの、元のキーから移した後のキーへの対応 */
+export type KeyMoves = Record<FileKey, FileKey>
 
 /**
  * 保存の結果
@@ -54,13 +99,14 @@ export type SaveResult =
 
 /**
  * 繰り返しの次回分を作った結果
- * - created：作った（fileName は次回分のファイル名）
- * - exists：同じ次回分がすでにあったので作らなかった
+ * - created：作った（key は次回分のファイル）
+ * - exists：同じ次回分がすでにあったので作らなかった（key はそのファイル）
  * - none：完了していない・繰り返しがないなど、作る対象ではなかった
+ * Ref は、画面との間では KeyRef、TaskStore の中では PathRef
  */
-export type RepeatResult =
-  | { status: 'created'; fileName: string; due: string | null; start: string | null }
-  | { status: 'exists'; fileName: string }
+export type RepeatResult<Ref = KeyRef> =
+  | ({ status: 'created'; due: string | null; start: string | null } & Ref)
+  | ({ status: 'exists' } & Ref)
   | { status: 'none' }
 
 /** ノートからチケットを起こすときの、タイトルのほかの値 */
@@ -80,22 +126,24 @@ export interface FromNoteRequest {
  * - conflict：ノートが最後に読んでから外部で変わっていたので、何も作らなかった（text は今のノートの中身）
  * - not-written-back：チケットは作ったが、ノートに書き戻せなかった（作っている間にノートが外部で変わった、
  *   書き込みに失敗したなど）。line は「宿題」に書くはずだった行（手で書き足してもらう）
+ * Ref（作ったチケット）は、画面との間では KeyRef、TaskStore の中では PathRef
  */
-export type FromNoteResult =
-  | { status: 'created'; fileName: string; noteText: string }
+export type FromNoteResult<Ref = KeyRef> =
+  | ({ status: 'created'; noteText: string } & Ref)
   | { status: 'conflict'; text: string }
-  | { status: 'not-written-back'; fileName: string; line: string; reason: string }
+  | ({ status: 'not-written-back'; line: string; reason: string } & Ref)
 
 /**
  * tasks/ 直下のルールのファイル（RULES.md など）とテンプレートの見本が、アプリの原本と同じか
  * - same：同じ（見本は、あれば中身を問わず same）
- * - different：違う（手で直した、古い版のまま、など）
+ * - older：リリースした前の版の原本と同じ（更新を勧める）
+ * - different：どの版の原本とも違う（手で直した、または新しい版の mokkan で更新した。更新は勧めない）
  * - missing：ない
  */
 export interface RuleFileStatus {
   /** tasks/ からのパス（`RULES.md`・`templates/notes/議事メモ.md` など） */
   name: string
-  state: 'same' | 'different' | 'missing'
+  state: 'same' | 'older' | 'different' | 'missing'
   /** テンプレートの見本か（ないときだけ置く。手で直しても「違う」にしない）。なければルールのファイル */
   sample?: boolean
 }
@@ -132,21 +180,41 @@ export interface MokkanApi {
   getState(): Promise<AppState>
   /** 状態が変わるたびに呼ばれる。戻り値の関数で購読をやめる */
   onStateChange(listener: (state: AppState) => void): () => void
-  /** フォルダを選ぶダイアログを開く。キャンセルしたら今の状態を返す */
+  /**
+   * 個人のフォルダを選ぶダイアログを開き、個人のフォルダだけを開き直す。キャンセルしたら今の状態を返す
+   * （チームのフォルダと同じ場所は選べない）
+   */
   chooseFolder(): Promise<AppState>
-  /** tickets/ を作り、ルールのファイル（RULES.md・テンプレート・CLAUDE.md・AGENTS.md）がなければ置く */
-  initFolder(): Promise<AppState>
+  /**
+   * tickets/ を作り、ルールのファイル（RULES.md・テンプレート・CLAUDE.md・AGENTS.md）がなければ置く
+   * @param folder 準備するフォルダ。なければ個人のフォルダ
+   */
+  initFolder(folder?: FolderId): Promise<AppState>
+  /**
+   * フォルダを今の場所で開き直す（見つからなかったフォルダを、同期が戻った後に読み直す）。ファイルには触らない
+   * @param folder 開き直すフォルダ（開いている一覧にあるもの）
+   */
+  reopenFolder(folder: FolderId): Promise<AppState>
+  /** チームのフォルダを選ぶダイアログを開いて足す。キャンセルしたら今の状態を返す */
+  addTeamFolder(): Promise<AppState>
+  /** チームのフォルダを設定から外し、監視を止める（フォルダのファイルには触らない） */
+  removeTeamFolder(folder: FolderId): Promise<AppState>
+  /** フォルダの表示名と色（個人設定）を変える。書いていない項目はそのまま、null の項目は既定に戻す */
+  setFolderLook(folder: FolderId, look: FolderLookPatch): Promise<AppState>
+  /** チームのフォルダだけの自分の名前を変える（null か空なら、全体の名前に戻す） */
+  setFolderUserName(folder: FolderId, userName: string | null): Promise<AppState>
   /**
    * テンプレート（既定は TEMPLATE.md）から新しいチケットを作る。着手日に今日・担当者と作成者に自分の名前を入れる
    * （テンプレートに値が書いてある項目は、テンプレートの値のまま）
    * @param tags 初めに付けるタグ（絞り込みでタグを1つだけ選んでいるときのそのタグ）
    * @param template tasks/templates/tickets/ のテンプレートの名前。null なら既定
    */
-  createTicket(tags?: string[], template?: string | null): Promise<CreateResult>
-  /** テンプレート（既定は NOTE_TEMPLATE.md）から新しいノートを作る。fileName は `notes/…/ファイル名` */
-  createNote(request?: CreateNoteRequest): Promise<CreateResult>
+  createTicket(tags?: string[], template?: string | null, folder?: FolderId): Promise<CreateResult>
+  /** テンプレート（既定は NOTE_TEMPLATE.md）から新しいノートを作る */
+  /** ノートを作る（folder を渡さなければ個人のフォルダ。テンプレートと作成者の名前はそのフォルダのもの） */
+  createNote(request?: CreateNoteRequest, folder?: FolderId): Promise<CreateResult>
   /** tasks/templates/ のテンプレートの名前を読む */
-  listTemplates(): Promise<TemplateList>
+  listTemplates(folder?: FolderId): Promise<TemplateList>
   /** 前回選んだテンプレート（個人設定）。既定なら null */
   getTemplateChoice(kind: TemplateKind): Promise<string | null>
   setTemplateChoice(kind: TemplateKind, name: string | null): Promise<void>
@@ -158,31 +226,31 @@ export interface MokkanApi {
    * @param parent 作る場所（notes/ の中のフォルダ。空文字なら notes/ の直下）
    * @returns 作ったフォルダ（`案件A/定例` など）
    */
-  createNoteFolder(parent: string, name: string): Promise<string>
+  createNoteFolder(parent: string, name: string, folder?: FolderId): Promise<string>
   /**
    * ノートを notes/ の中の別のフォルダに移す（名前は変えない）
    * @param folder 移す先（空文字なら notes/ の直下）
    * @returns 元のキーから、移した後のキーへの対応（archiveTicket と同じ形）
    */
-  moveNote(fileName: string, folder: string): Promise<Record<string, string>>
+  moveNote(key: FileKey, folder: string): Promise<KeyMoves>
   /**
    * ノートからチケットを起こし、ノートの「宿題」に書き戻す
    * @param noteBase 画面が最後に読んだノートの中身。ファイルがこれと違えば何もしない
    */
   createTicketFromNote(
-    noteFileName: string,
+    noteKey: FileKey,
     noteBase: string,
     title: string,
     options?: FromNoteRequest
   ): Promise<FromNoteResult>
   /** ルールのファイルが原本と同じかを調べる */
-  checkRuleFiles(): Promise<RuleFileStatus[]>
+  checkRuleFiles(folder?: FolderId): Promise<RuleFileStatus[]>
   /** 指定したルールのファイルを原本にする（違うものは今のファイルをごみ箱に移してから置く） */
-  updateRuleFiles(names: string[]): Promise<RuleFileStatus[]>
+  updateRuleFiles(names: string[], folder?: FolderId): Promise<RuleFileStatus[]>
   /** 完了した繰り返しのチケットの次回分を作る（完了にした操作のあとで呼ぶ） */
-  createNextRepeat(fileName: string): Promise<RepeatResult>
+  createNextRepeat(key: FileKey): Promise<RepeatResult>
   /** チケットを完了にし（status と done の行だけを変える）、繰り返しがあれば次回分を作る（時間割から） */
-  completeTicket(fileName: string): Promise<RepeatResult>
+  completeTicket(key: FileKey): Promise<RepeatResult>
   /** その日の時間割（days/YYYY-MM-DD.md）といつもの予定（days/routine.md）の中身。ないものは null */
   readDay(date: string): Promise<{ text: string | null; routine: string | null }>
   /**
@@ -193,38 +261,51 @@ export interface MokkanApi {
   /** 作業する時間（tasks/days/routine.md の frontmatter の work。0時からの分） */
   getWorkHours(): Promise<WorkHours>
   setWorkHours(hours: WorkHours): Promise<void>
-  /** チケット（またはノート。キーは `notes/ファイル名`）のファイルの中身を読む。ないときは null */
-  readTicket(fileName: string): Promise<string | null>
+  /** チケット（またはノート）のファイルの中身を読む。ないときは null */
+  readTicket(key: FileKey): Promise<string | null>
   /**
    * チケットを保存する。ファイルの今の中身が baseText と同じときだけ書き込む
    * @param force 外部の変更があっても上書きする（ユーザーが「自分の変更を残す」を選んだとき）
    */
-  saveTicket(
-    fileName: string,
-    baseText: string,
-    newText: string,
-    force?: boolean
-  ): Promise<SaveResult>
+  saveTicket(key: FileKey, baseText: string, newText: string, force?: boolean): Promise<SaveResult>
   /** このアプリで作ったばかりで、タイトルも本文も空のままなら削除する。削除したら true */
-  discardIfEmpty(fileName: string): Promise<boolean>
+  discardIfEmpty(key: FileKey): Promise<boolean>
   /**
    * 完了したチケットを、子孫と一緒に archive/ に移す
-   * @returns 元のキー（Ticket.fileName）から、移した後のキーへの対応
+   * @returns 元のキーから、移した後のキーへの対応
    */
-  archiveTicket(fileName: string): Promise<Record<string, string>>
+  archiveTicket(key: FileKey): Promise<KeyMoves>
   /** アーカイブしたチケットを、アーカイブしている子孫と一緒に tickets/ に戻す。戻り値は archiveTicket と同じ */
-  restoreTicket(fileName: string): Promise<Record<string, string>>
-  /** 完了日が cutoff（YYYY-MM-DD）以前のチケットを、まとめて archive/ に移す。戻り値は archiveTicket と同じ */
-  archiveDoneBefore(cutoff: string): Promise<Record<string, string>>
+  restoreTicket(key: FileKey): Promise<KeyMoves>
+  /**
+   * 完了日が cutoff（YYYY-MM-DD）以前のチケットを、まとめて archive/ に移す。戻り値は archiveTicket と同じ
+   * @param folders 移すフォルダ（絞り込みで選んでいるもの。archiveFolders）。なければ個人のフォルダだけ
+   */
+  archiveDoneBefore(cutoff: string, folders?: FolderId[]): Promise<KeyMoves>
   /** チケットを子孫と一緒に OS のごみ箱に移す。移した件数を返す */
-  deleteTicket(fileName: string): Promise<number>
+  deleteTicket(key: FileKey): Promise<number>
   /** チケットを既定のアプリ（外部のエディタ）で開く */
-  openExternal(fileName: string): Promise<void>
+  openExternal(key: FileKey): Promise<void>
+  /**
+   * notes/ の下の md 以外のファイルを、既定のアプリで開く（AppState.noteFiles にあるもので、開いてよい拡張子だけ。
+   * canOpenNoteFile）。開けない種類なら断る
+   */
+  openNoteFile(key: FileKey): Promise<void>
+  /** notes/ の下の md 以外のファイルを、エクスプローラー（Mac は Finder）で選んだ状態で開く */
+  revealNoteFile(key: FileKey): Promise<void>
+  /**
+   * notes/ の下の PDF・画像の中身を読む（右の欄のプレビュー用。previewTypeOf の種類だけ、PREVIEW_MAX_BYTES まで）。
+   * ほかの種類・大きすぎるファイルなら断る
+   */
+  readNoteFile(key: FileKey): Promise<Uint8Array>
   /** tasks/ フォルダをエクスプローラーで開く */
-  revealFolder(): Promise<void>
+  revealFolder(folder?: FolderId): Promise<void>
   /** 保存した一覧の並び順（個人設定）。保存していなければ null */
   getListSort(): Promise<ListSort | null>
   setListSort(sort: ListSort): Promise<void>
+  /** 前回の絞り込み（個人設定）。保存していなければ null */
+  getListFilter(): Promise<ListFilter | null>
+  setListFilter(filter: ListFilter): Promise<void>
   /** 画面ごとの編集画面の幅（個人設定）。動かしていない画面は入らない */
   getPaneWidths(): Promise<PaneWidths>
   /** 編集画面の幅を保存する。null なら初めの幅に戻す */
@@ -241,22 +322,22 @@ export interface MokkanApi {
   /** チケット・ノート・アーカイブを、タイトルと本文から探す */
   search(query: string, options: SearchOptions): Promise<SearchHit[]>
   /** ノートの点検（切れたリンク・見直していない知識など）。呼ぶたびにファイルを読む。結果はファイルに書かない */
-  lint(): Promise<LintItem[]>
+  lint(folder?: FolderId): Promise<LintItem[]>
   /** そのチケット・ノートへのリンク（本文の md のリンクと ID）があるファイル */
-  backlinks(fileName: string): Promise<Backlink[]>
+  backlinks(key: FileKey): Promise<Backlink[]>
   /**
    * 点検で見つけたずれたリンクを、リンク先の今のファイルへの相対パスに書き換える
    * @param href ファイルに書いてあるリンク先（LintItem.href）
    */
-  fixLink(fileName: string, href: string): Promise<void>
+  fixLink(key: FileKey, href: string): Promise<void>
   /** 点検し直し、結果を md の箇条書きにしてクリップボードに入れる（ファイルには書かない）。見つかった件数を返す */
-  copyLintReport(): Promise<number>
+  copyLintReport(folder?: FolderId): Promise<number>
   /** ヘルプの「AI に頼む文」（help.ts の id）をクリップボードに入れる */
   copyHelpPrompt(id: string): Promise<void>
   /** ノートからタスクを起こしてもらう、AI に頼む文（help.ts の notePromptText）をクリップボードに入れる */
-  copyNotePrompt(noteFileName: string): Promise<void>
+  copyNotePrompt(noteKey: FileKey): Promise<void>
   /** 今の tasks/ のフォルダの場所をクリップボードに入れる（AI をそこで起動してもらうため） */
-  copyTasksDir(): Promise<void>
+  copyTasksDir(folder?: FolderId): Promise<void>
   /** 案内を閉じた（または設定を開いた）。今の版を覚え、次からは出さない */
   dismissOnboarding(): Promise<void>
   /** タグの色（色相 0〜359）を tasks/TAGS.md に書く。null なら指定を外す（名前から決める色に戻す） */
@@ -269,6 +350,11 @@ export const IPC = {
   stateChanged: 'mokkan:state-changed',
   chooseFolder: 'mokkan:choose-folder',
   initFolder: 'mokkan:init-folder',
+  reopenFolder: 'mokkan:reopen-folder',
+  addTeamFolder: 'mokkan:add-team-folder',
+  removeTeamFolder: 'mokkan:remove-team-folder',
+  setFolderLook: 'mokkan:set-folder-look',
+  setFolderUserName: 'mokkan:set-folder-user-name',
   createTicket: 'mokkan:create-ticket',
   createNote: 'mokkan:create-note',
   listTemplates: 'mokkan:list-templates',
@@ -295,9 +381,14 @@ export const IPC = {
   archiveDoneBefore: 'mokkan:archive-done-before',
   deleteTicket: 'mokkan:delete-ticket',
   openExternal: 'mokkan:open-external',
+  openNoteFile: 'mokkan:open-note-file',
+  revealNoteFile: 'mokkan:reveal-note-file',
+  readNoteFile: 'mokkan:read-note-file',
   revealFolder: 'mokkan:reveal-folder',
   getListSort: 'mokkan:get-list-sort',
   setListSort: 'mokkan:set-list-sort',
+  getListFilter: 'mokkan:get-list-filter',
+  setListFilter: 'mokkan:set-list-filter',
   getPaneWidths: 'mokkan:get-pane-widths',
   setPaneWidth: 'mokkan:set-pane-width',
   getUserName: 'mokkan:get-user-name',

@@ -1,0 +1,21 @@
+{
+  ".claude/skills/mokkan-planning-days/SKILL.md": [
+    "717592692ae3c2f58f26876f5607d04f39e12d3abfad61582020d5a5fca5071c"
+  ],
+  "AGENTS.md": [
+    "52c726f5eb9d79c3e9f7178f5b543b69c7f5b1aa00c49f19e6baf4e46d4e9a1b",
+    "6aed49b269cae7952e0b9ffcb6e753b96ee06f96860c0032e8fe1e2d0d9aaa1e"
+  ],
+  "CLAUDE.md": [
+    "52c726f5eb9d79c3e9f7178f5b543b69c7f5b1aa00c49f19e6baf4e46d4e9a1b",
+    "6aed49b269cae7952e0b9ffcb6e753b96ee06f96860c0032e8fe1e2d0d9aaa1e"
+  ],
+  "NOTE_TEMPLATE.md": ["3b57eb603848c7f3e822b6404a261d9e70d2cd17f421a4e7bd9e2c4658c09edb"],
+  "RULES.md": [
+    "1e28029239e92960a787123b31cbd96116ff874d1f012fe6f99efcbf4738dde4",
+    "e4bb000a58b6606e33d77b9f7ee160b598483cf1252f9e56181f3c45b6dbeb11",
+    "92a5d419e77c21585961b3d5a4c75fda0d0d68880a8ace3ff08c5fc4e9f70b4f",
+    "a9a6e1e153e0994f397a69a908545fb8eb4ba6c026677a093dbbe09b62c94174"
+  ],
+  "TEMPLATE.md": ["c88e59c4985d0c603a76c3b0c7f2e6e22f33947e6817de4b817de05a9b98eeb5"]
+}

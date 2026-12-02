@@ -5,12 +5,24 @@ import { readFileSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 import { DEFAULT_AI_SERVICE, asAiService, type AiService } from '../shared/aiService'
 import type { TemplateKind } from '../shared/api'
+import {
+  asFolderPrefs,
+  asTeamFolders,
+  type FolderPrefs,
+  type TeamFolderSetting
+} from '../shared/folders'
 import { asPaneWidths, type PaneView, type PaneWidths } from '../shared/paneWidth'
-import { asListSort, type ListSort } from '../shared/ticket'
+import { asListFilter, asListSort, type ListFilter, type ListSort } from '../shared/ticket'
 
 interface Settings {
   tasksDir?: string
+  /** 個人のフォルダの表示名と色 */
+  personalFolder?: unknown
+  /** チームのフォルダ（場所・表示名・色）の並び */
+  teamFolders?: unknown
   listSort?: unknown
+  /** 一覧・カレンダー・ガントの絞り込み（前回のもの。起動したときに戻す） */
+  listFilter?: unknown
   userName?: unknown
   lastVersion?: unknown
   templateChoice?: unknown
@@ -53,6 +65,24 @@ export function saveTasksDir(tasksDir: string): void {
   writeSettings({ tasksDir })
 }
 
+/** 個人のフォルダの表示名と色（保存していなければ空。既定は画面に出すときに決める） */
+export function getPersonalFolderPrefs(): FolderPrefs {
+  return asFolderPrefs(readSettings().personalFolder)
+}
+
+export function savePersonalFolderPrefs(prefs: FolderPrefs): void {
+  writeSettings({ personalFolder: prefs })
+}
+
+/** チームのフォルダの並び（設定の順。読めない項目は捨てる） */
+export function getTeamFolders(): TeamFolderSetting[] {
+  return asTeamFolders(readSettings().teamFolders)
+}
+
+export function saveTeamFolders(folders: TeamFolderSetting[]): void {
+  writeSettings({ teamFolders: folders })
+}
+
 /** 一覧の並び順。保存していない・読めない値なら null */
 export function getListSort(): ListSort | null {
   return asListSort(readSettings().listSort)
@@ -60,6 +90,15 @@ export function getListSort(): ListSort | null {
 
 export function saveListSort(sort: ListSort): void {
   writeSettings({ listSort: sort })
+}
+
+/** 前回の絞り込み。保存していない・読めない値なら null */
+export function getListFilter(): ListFilter | null {
+  return asListFilter(readSettings().listFilter)
+}
+
+export function saveListFilter(filter: ListFilter): void {
+  writeSettings({ listFilter: filter })
 }
 
 /** 画面ごとの編集画面の幅。動かしていない画面は入らない */

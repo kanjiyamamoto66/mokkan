@@ -3,6 +3,7 @@
 
 import { parse } from 'yaml'
 import { parseDuration } from './duration'
+import { PERSONAL_FOLDER, fileKey, isFolderId, type FileKey, type FolderId } from './folder'
 import { matchesTags } from './tagKey'
 
 export type Status = 'todo' | 'doing' | 'waiting' | 'done'
@@ -14,10 +15,14 @@ export const DEFAULT_PRIORITY: Priority = 2
 
 export interface Ticket {
   /**
-   * チケットを表すキー。tickets/ のファイルはファイル名、アーカイブしたものは `archive/ファイル名`
-   * （画面と裏方の間で、どのファイルかを指すのに使う）
+   * フォルダの中のパス。tickets/ のファイルはファイル名、アーカイブしたものは `archive/ファイル名`
+   * （リンクの相対パスなど、フォルダの中の計算に使う）
    */
   fileName: string
+  /** 開いているフォルダ（tasks/）の ID */
+  folderId: FolderId
+  /** フォルダをまたいでファイルを指すキー（`personal:x.md`）。画面と裏方の間でどのファイルかを指すのに使う */
+  key: FileKey
   /** tasks/archive/ にあるか */
   archived: boolean
   /** ファイル名の先頭から読んだID。IDで始まらない名前なら null */
@@ -62,11 +67,18 @@ export type WarningKind =
   | 'start-after-due'
   /** tasks/TAGS.md（タグの色）が読めない・競合コピーがある */
   | 'tags-file'
+  /** チームのフォルダが見つからない・準備されていない */
+  | 'folder'
+  /** tasks/MEMBERS.md（メンバーの一覧）が読めない・競合コピーがある */
+  | 'members-file'
+  /** 担当者がメンバーの一覧にない */
+  | 'member'
 
 export interface TicketWarning {
   kind: WarningKind
   message: string
-  fileNames: string[]
+  /** 警告の対象のファイルのキー */
+  keys: FileKey[]
 }
 
 // ---- ID とファイル名 ----
@@ -198,10 +210,20 @@ export function asTags(value: unknown): string[] {
   return single ? [single] : []
 }
 
-/** ファイル名と中身からチケットを読み取る。書き換えは一切しない */
-export function parseTicket(fileName: string, text: string): Ticket {
+/**
+ * ファイル名と中身からチケットを読み取る。書き換えは一切しない
+ * @param fileName フォルダの中のパス（`x.md`・`archive/x.md`）
+ * @param folderId 開いているフォルダの ID（キーを作るのに使う）
+ */
+export function parseTicket(
+  fileName: string,
+  text: string,
+  folderId: FolderId = PERSONAL_FOLDER
+): Ticket {
   const ticket: Ticket = {
     fileName,
+    folderId,
+    key: fileKey(folderId, fileName),
     archived: false,
     fileId: idFromFileName(fileName),
     id: null,
@@ -302,6 +324,8 @@ export function fillTemplate(
 // ---- 一覧 ----
 
 export interface ListFilter {
+  /** 開いているフォルダ（個人・チーム）の絞り込み。空ならすべて */
+  folders: FolderId[]
   statuses: Status[]
   /** タグ。同じキーのタグどうしは「または」、違うキーどうしは「かつ」（matchesTags） */
   tags: string[]
@@ -320,6 +344,7 @@ export interface ListFilter {
 export const UNASSIGNED = ''
 
 export const DEFAULT_FILTER: ListFilter = {
+  folders: [],
   statuses: [],
   tags: [],
   priorities: [],
@@ -376,6 +401,53 @@ export function asListSort(value: unknown): ListSort | null {
   return { key: validKey, direction }
 }
 
+/** 保存する絞り込みの、項目ごとの数と名前の長さの上限（設定ファイルが大きくならないように） */
+const MAX_FILTER_VALUES = 200
+const MAX_FILTER_VALUE_LENGTH = 200
+
+/**
+ * 設定ファイルや IPC から来た絞り込みを確かめる。形が違えば null。知らない値（状態・優先度・フォルダの ID の形）は除く
+ * 今あるフォルダ・タグ・名前かは見ない（画面が起動時に pruneFilter で外す）
+ */
+export function asListFilter(value: unknown): ListFilter | null {
+  if (!value || typeof value !== 'object' || Array.isArray(value)) return null
+  const v = value as Record<string, unknown>
+  const list = (x: unknown): unknown[] | null =>
+    Array.isArray(x) && x.length <= MAX_FILTER_VALUES ? x : null
+  const texts = (x: unknown): string[] | null => {
+    const items = list(x)
+    if (!items) return null
+    return [
+      ...new Set(
+        items.filter(
+          (s): s is string => typeof s === 'string' && s.length <= MAX_FILTER_VALUE_LENGTH
+        )
+      )
+    ]
+  }
+  const folders = texts(v.folders)
+  const statuses = list(v.statuses)
+  const tags = texts(v.tags)
+  const priorities = list(v.priorities)
+  const assignees = texts(v.assignees)
+  if (!folders || !statuses || !tags || !priorities || !assignees) return null
+  const flag = (x: unknown): boolean | null => (typeof x === 'boolean' ? x : null)
+  const showFutureStart = flag(v.showFutureStart)
+  const showDone = flag(v.showDone)
+  const showArchived = flag(v.showArchived)
+  if (showFutureStart === null || showDone === null || showArchived === null) return null
+  return {
+    folders: folders.filter(isFolderId),
+    statuses: STATUSES.filter((s) => statuses.includes(s)),
+    tags: tags.filter((t) => t.trim() !== ''),
+    priorities: ([1, 2, 3] as const).filter((p) => priorities.includes(p)),
+    assignees,
+    showFutureStart,
+    showDone,
+    showArchived
+  }
+}
+
 /** 並べ替えに使う値。値がないものは null（向きに関係なく最後に置く） */
 function sortValue(t: Ticket, key: SortKey): string | number | null {
   switch (key) {
@@ -419,8 +491,9 @@ export function ticketComparator(sort: ListSort): (a: Ticket, b: Ticket) => numb
   }
 }
 
-/** 状態・タグ・優先度・担当者・完了・アーカイブの絞り込みに合うか（一覧・カレンダー・ガントで共通） */
+/** フォルダ・状態・タグ・優先度・担当者・完了・アーカイブの絞り込みに合うか（一覧・カレンダー・ガントで共通） */
 export function matchesFilter(t: Ticket, filter: ListFilter): boolean {
+  if (filter.folders.length > 0 && !filter.folders.includes(t.folderId)) return false
   if (t.archived && !filter.showArchived) return false
   if (t.status === 'done' && !filter.showDone && !(t.archived && filter.showArchived)) return false
   if (filter.statuses.length > 0 && !(t.status && filter.statuses.includes(t.status))) return false
@@ -467,7 +540,7 @@ const DATE_ONLY = /^\d{4}-\d{2}-\d{2}$/
 
 /** チケットとノートに共通する、ファイルとしての項目 */
 interface FileEntry {
-  fileName: string
+  key: FileKey
   fileId: string | null
   id: string | null
   parseError: string | null
@@ -477,19 +550,19 @@ interface FileEntry {
 function fileWarnings(f: FileEntry): TicketWarning[] {
   const warnings: TicketWarning[] = []
   if (f.parseError) {
-    warnings.push({ kind: 'parse-error', message: f.parseError, fileNames: [f.fileName] })
+    warnings.push({ kind: 'parse-error', message: f.parseError, keys: [f.key] })
   }
   if (f.fileId === null) {
     warnings.push({
       kind: 'not-id-filename',
       message: 'ファイル名がIDで始まっていません。同期サービスの競合コピーかもしれません',
-      fileNames: [f.fileName]
+      keys: [f.key]
     })
   } else if (!f.parseError && f.id !== f.fileId) {
     warnings.push({
       kind: 'id-mismatch',
       message: `ファイル名のID（${f.fileId}）と frontmatter の id（${f.id ?? '空'}）が違います`,
-      fileNames: [f.fileName]
+      keys: [f.key]
     })
   }
   return warnings
@@ -509,7 +582,7 @@ export function findWarnings(tickets: Ticket[], notes: FileEntry[] = []): Ticket
       warnings.push({
         kind: 'start-after-due',
         message: `着手日（${t.start}）が期限（${t.due}）より後になっています`,
-        fileNames: [t.fileName]
+        keys: [t.key]
       })
     }
   }
@@ -532,7 +605,7 @@ export function findWarnings(tickets: Ticket[], notes: FileEntry[] = []): Ticket
       warnings.push({
         kind: 'duplicate-id',
         message: `同じ id（${id}）のファイルが ${same.length} つあります。競合コピーかもしれません`,
-        fileNames: same.map((t) => t.fileName)
+        keys: same.map((t) => t.key)
       })
     }
   }
@@ -544,7 +617,7 @@ export function findWarnings(tickets: Ticket[], notes: FileEntry[] = []): Ticket
       warnings.push({
         kind: 'missing-parent',
         message: `親チケット（${t.parent}）が見つかりません`,
-        fileNames: [t.fileName]
+        keys: [t.key]
       })
       continue
     }
@@ -563,7 +636,7 @@ export function findWarnings(tickets: Ticket[], notes: FileEntry[] = []): Ticket
         warnings.push({
           kind: 'parent-cycle',
           message: '親子関係が循環しています（お互いを親にしています）',
-          fileNames: members.map((x) => x.fileName)
+          keys: members.map((x) => x.key)
         })
       }
     }
@@ -575,7 +648,7 @@ export function findWarnings(tickets: Ticket[], notes: FileEntry[] = []): Ticket
       warnings.push({
         kind: 'missing-source',
         message: `元のノート（${t.source}）が見つかりません`,
-        fileNames: [t.fileName]
+        keys: [t.key]
       })
     }
   }

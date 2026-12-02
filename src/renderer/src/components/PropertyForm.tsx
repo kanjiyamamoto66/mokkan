@@ -1,5 +1,6 @@
 // frontmatter を編集するフォーム。変えた項目だけを onChange で渡す
 
+import type { FileKey } from '../../../shared/folder'
 import { useMemo, useState } from 'react'
 import { assigneeField, type FieldUpdates } from '../../../shared/frontmatter'
 import { listNotes, noteDate, type Note } from '../../../shared/note'
@@ -14,6 +15,7 @@ import {
   type Ticket
 } from '../../../shared/ticket'
 import type { TagColors } from '../../../shared/tagColor'
+import { nameCandidates } from '../../../shared/members'
 import { PRIORITY_LABELS, STATUS_LABELS } from '../labels'
 import { saveTagColor } from '../tagStyle'
 import { formatDuration, parseDuration } from '../../../shared/duration'
@@ -24,12 +26,14 @@ interface Props {
   ticket: Ticket
   tickets: Ticket[]
   notes: Note[]
+  /** 開いているファイルのフォルダのメンバーの一覧（MEMBERS.md）。なければ null（担当者・作成者の候補はこれまでの名前） */
+  members: string[] | null
   today: string
   /** タグの色（TAGS.md） */
   tagColors: TagColors
   disabled?: boolean
   onChange: (updates: FieldUpdates) => void
-  onOpen: (fileName: string) => void
+  onOpen: (key: FileKey) => void
 }
 
 const PRIORITIES: Priority[] = [1, 2, 3]
@@ -126,6 +130,7 @@ function PropertyForm({
   ticket,
   tickets,
   notes,
+  members,
   today,
   tagColors,
   disabled,
@@ -145,20 +150,18 @@ function PropertyForm({
       .filter((t) => t.id && !excluded.has(t.id) && t.status !== 'done')
       .sort((a, b) => (a.title || a.fileName).localeCompare(b.title || b.fileName, 'ja'))
   }, [ticket.id, tickets])
-  // 担当者・作成者の入力の候補（これまでに入力された名前）
+  // 担当者・作成者の入力の候補（メンバーの一覧があればその名前、なければこれまでに入力された名前）
   const people = useMemo(
     () =>
-      [
-        ...new Set([
-          ...collectAssignees(tickets),
-          ...tickets.flatMap((t) => (t.author ? [t.author] : []))
-        ])
-      ].sort((a, b) => a.localeCompare(b, 'ja')),
-    [tickets]
+      nameCandidates(members, [
+        ...collectAssignees(tickets),
+        ...tickets.flatMap((t) => (t.author ? [t.author] : []))
+      ]),
+    [members, tickets]
   )
   const allTags = useMemo(() => collectTags(tickets), [tickets])
   // 編集画面のチケットは画面で読み直したものなので、更新日時は裏方の一覧から取る
-  const modified = tickets.find((t) => t.fileName === ticket.fileName)?.modified ?? null
+  const modified = tickets.find((t) => t.key === ticket.key)?.modified ?? null
   const parentMissing = ticket.parent !== null && !tickets.some((t) => t.id === ticket.parent)
 
   const changeStatus = (status: string): void => {
@@ -273,7 +276,7 @@ function PropertyForm({
               <option value={ticket.parent!}>{ticket.parent}（見つかりません）</option>
             )}
             {parentOptions.map((t) => (
-              <option key={t.fileName} value={t.id!}>
+              <option key={t.key} value={t.id!}>
                 {t.title || '（タイトルなし）'}
               </option>
             ))}
@@ -293,7 +296,7 @@ function PropertyForm({
                 <option value={ticket.source}>{ticket.source}（見つかりません）</option>
               )}
               {noteOptions.map((n) => (
-                <option key={n.fileName} value={n.id!}>
+                <option key={n.key} value={n.id!}>
                   {noteDate(n) ?? '日付なし'} {n.title || '（タイトルなし）'}
                 </option>
               ))}
@@ -302,7 +305,7 @@ function PropertyForm({
               <button
                 type="button"
                 className="ghost"
-                onClick={() => onOpen(sourceNote.fileName)}
+                onClick={() => onOpen(sourceNote.key)}
                 title="元のノートを開く"
               >
                 開く
@@ -323,8 +326,8 @@ function PropertyForm({
           <span className="label">子チケット</span>
           <ul>
             {children.map((c) => (
-              <li key={c.fileName}>
-                <button className="link" onClick={() => onOpen(c.fileName)}>
+              <li key={c.key}>
+                <button className="link" onClick={() => onOpen(c.key)}>
                   {c.title || '（タイトルなし）'}
                 </button>
                 {c.status && (

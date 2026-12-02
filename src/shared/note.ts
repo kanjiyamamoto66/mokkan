@@ -2,6 +2,7 @@
 // 裏方（main）と画面（renderer）の両方から使う
 
 import { parse } from 'yaml'
+import { PERSONAL_FOLDER, fileKey, type FileKey, type FolderId } from './folder'
 import { replaceBody } from './frontmatter'
 import { validDate } from './schedule'
 import { matchesTags } from './tagKey'
@@ -17,7 +18,7 @@ import {
 
 /** ノートを置くフォルダの名前（tasks/ の中） */
 export const NOTES_DIR = 'notes'
-/** ノートのキー（Note.fileName）の頭 */
+/** ノートのフォルダの中のパス（Note.fileName）の頭 */
 export const NOTES_PREFIX = `${NOTES_DIR}/`
 /** プロジェクトをまたぐ知識を置くフォルダ（notes/ の直下）。ここのノートから起こしたチケットには、フォルダ名のタグを付けない */
 export const COMMON_FOLDER = '共通'
@@ -33,10 +34,14 @@ export type NoteType = (typeof NOTE_TYPES)[number]
 
 export interface Note {
   /**
-   * ノートを表すキー。`notes/ファイル名`、フォルダの中なら `notes/フォルダ/ファイル名`
-   * （画面と裏方の間で、どのファイルかを指すのに使う。区切りはいつも `/`）
+   * フォルダの中のパス。`notes/ファイル名`、フォルダの中なら `notes/フォルダ/ファイル名`（区切りはいつも `/`）
+   * （リンクの相対パスなど、フォルダの中の計算に使う）
    */
   fileName: string
+  /** 開いているフォルダ（tasks/）の ID。notes/ の中のフォルダは `folder` */
+  folderId: FolderId
+  /** フォルダをまたいでファイルを指すキー（`personal:notes/…`）。画面と裏方の間でどのファイルかを指すのに使う */
+  key: FileKey
   /** notes/ の中のフォルダ（`案件A/定例` など）。notes/ の直下なら空文字 */
   folder: string
   /** ファイル名の先頭から読んだID。IDで始まらない名前なら null */
@@ -148,11 +153,15 @@ function asNoteType(value: unknown): NoteType {
 /**
  * キーと中身からノートを読み取る。書き換えは一切しない
  * @param key `notes/ファイル名`・`notes/フォルダ/ファイル名`（ファイル名だけでもよい）
+ * @param folderId 開いているフォルダの ID（キーを作るのに使う）
  */
-export function parseNote(key: string, text: string): Note {
+export function parseNote(key: string, text: string, folderId: FolderId = PERSONAL_FOLDER): Note {
   const { folder, name } = splitNoteKey(key)
+  const fileName = noteKey(folder, name)
   const note: Note = {
-    fileName: noteKey(folder, name),
+    fileName,
+    folderId,
+    key: fileKey(folderId, fileName),
     folder,
     fileId: idFromFileName(name),
     id: null,

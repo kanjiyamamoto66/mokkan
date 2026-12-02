@@ -9,6 +9,7 @@ import {
   entryLine,
   formatDuration,
   formatTime,
+  idRefContent,
   layoutColumns,
   linkOf,
   missingRoutine,
@@ -18,6 +19,7 @@ import {
   parseDuration,
   parseRoutine,
   parseTime,
+  refIdOf,
   routineFor,
   routineWorkHours,
   setRoutineWorkHours
@@ -99,6 +101,33 @@ describe('日のファイルを読む', () => {
 
   it('frontmatter の中の行は読まない', () => {
     expect(parseDay('---\nx: - 10:00-11:00 y\n---\n').entries).toEqual([])
+  })
+
+  it('ほかのフォルダのチケットは、内容の終わりの括弧の ID で読む（リンクがあればリンクを使う）', () => {
+    const text =
+      '- 10:00-11:30 見積を作る（20261124-1000-abcd）\n' +
+      '- 13:00-13:30 定例の資料 (20261124-1000-ef12)\n' +
+      '- 14:00-15:00 [リンク](../tickets/20261124-1000-zz99.md)（20261124-1000-abcd）\n' +
+      '- 15:00-16:00 （20261124-1000-abcd）の続き\n'
+    const entries = parseDay(text).entries
+    expect(entries.map((e) => [e.label, e.href, e.refId])).toEqual([
+      ['見積を作る', null, '20261124-1000-abcd'],
+      ['定例の資料', null, '20261124-1000-ef12'],
+      ['リンク', '../tickets/20261124-1000-zz99.md', null],
+      // 終わりにないものは、文字だけの予定
+      [null, null, null]
+    ])
+  })
+
+  it('ほかのフォルダのチケットを置くときは「タイトル（ID）」と書き、読み直すと同じ ID になる', () => {
+    expect(idRefContent('見積を\n作る', '20261124-1000-abcd')).toBe(
+      '見積を 作る（20261124-1000-abcd）'
+    )
+    expect(idRefContent('', '20261124-1000-abcd')).toBe('（タイトルなし）（20261124-1000-abcd）')
+    expect(refIdOf(idRefContent('a（b）', '20261124-1000-abcd'))).toEqual({
+      label: 'a（b）',
+      id: '20261124-1000-abcd'
+    })
   })
 })
 

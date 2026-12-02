@@ -1,6 +1,7 @@
 // カレンダー（月表示）。due の日にチケットを置き、start があれば start から due までの帯にする
 // クリックで編集画面を開く。マウスを乗せると「親 > 子」の経路を出す。ドラッグで日付を動かす機能は今後検討する（仕様書の「今後の候補」）
 
+import { isFileKey, splitFileKey, type FileKey } from '../../../shared/folder'
 import FullCalendar from '@fullcalendar/react'
 import dayGridPlugin from '@fullcalendar/react/daygrid'
 import jaLocale from '@fullcalendar/react/locales/ja'
@@ -12,19 +13,23 @@ import { useMemo } from 'react'
 import { addDays, type CalendarItem } from '../../../shared/schedule'
 import { tagHue, type TagColors } from '../../../shared/tagColor'
 import { useDarkMode } from '../useDarkMode'
+import FolderBadge from './FolderBadge'
+import type { FolderLooks } from '../folderStyle'
 import Legend from './Legend'
 
 interface Props {
   items: CalendarItem[]
-  selected: string | null
+  selected: FileKey | null
   /** タグの色（TAGS.md）。選んでいないタグは名前から決める */
   tagColors: TagColors
   /** 凡例に出すタグ */
   tags: string[]
-  onOpen: (fileName: string) => void
+  /** どのフォルダのものかの印（フォルダが1つだけなら null） */
+  folderLooks: FolderLooks | null
+  onOpen: (key: FileKey) => void
 }
 
-function eventClass(item: CalendarItem, selected: string | null, colors: TagColors): string {
+function eventClass(item: CalendarItem, selected: FileKey | null, colors: TagColors): string {
   return [
     'mk-event',
     // 左の線は最初のタグの色。色相ごとの class に --tag-h を入れる（下の <style>）
@@ -32,13 +37,20 @@ function eventClass(item: CalendarItem, selected: string | null, colors: TagColo
     `mk-p${item.priority}`,
     item.status ? `mk-${item.status}` : '',
     item.overdue ? 'mk-overdue' : '',
-    item.fileName === selected ? 'mk-selected' : ''
+    item.key === selected ? 'mk-selected' : ''
   ]
     .filter(Boolean)
     .join(' ')
 }
 
-function CalendarView({ items, selected, tagColors, tags, onOpen }: Props): React.JSX.Element {
+function CalendarView({
+  items,
+  selected,
+  tagColors,
+  tags,
+  folderLooks,
+  onOpen
+}: Props): React.JSX.Element {
   const dark = useDarkMode()
   // FullCalendar の予定には style を渡せないので、使っている色相ごとに class を作る
   const hueStyles = useMemo(
@@ -51,7 +63,7 @@ function CalendarView({ items, selected, tagColors, tags, onOpen }: Props): Reac
   const events = useMemo(
     () =>
       items.map((item) => ({
-        id: item.fileName,
+        id: item.key,
         title: item.title || '（タイトルなし）',
         start: item.start,
         // 終日の予定の end は「その日を含まない」ので、最後の日の翌日を渡す
@@ -67,6 +79,7 @@ function CalendarView({ items, selected, tagColors, tags, onOpen }: Props): Reac
           // 同じ日に並べる順（親子のまとまりの中では親が上。eventOrder で使う）
           // （FullCalendar は 0 を「値なし」と同じに扱うことがあるので、1から数える）
           mkOrder: item.order + 1,
+          folder: splitFileKey(item.key).folder,
           // 優先度の丸は、見た目が煩雑にならないよう「高」だけに出す
           high: item.priority === 1
         }
@@ -102,6 +115,7 @@ function CalendarView({ items, selected, tagColors, tags, onOpen }: Props): Reac
                   !
                 </span>
               )}
+              <FolderBadge folder={arg.event.extendedProps.folder} looks={folderLooks} />
               {arg.event.extendedProps.parentTitle && (
                 <span className="mk-parent">{String(arg.event.extendedProps.parentTitle)} › </span>
               )}
@@ -111,7 +125,8 @@ function CalendarView({ items, selected, tagColors, tags, onOpen }: Props): Reac
         )}
         eventClick={(info) => {
           info.jsEvent.preventDefault()
-          onOpen(info.event.id)
+          // 予定の id はチケットのキー（calendarItems の key）
+          if (isFileKey(info.event.id)) onOpen(info.event.id)
         }}
       />
     </div>

@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest'
+import type { FileKey } from './folder'
+import { pathOfKey, personalKey } from './testing'
 import { compareHits, removeTranscript, searchFile, splitTerms, type SearchHit } from './search'
 
 const ticket =
@@ -12,9 +14,10 @@ const entry = (
   modified = 0
 ): {
   fileName: string
+  key: FileKey
   title: string
   modified: number
-} => ({ fileName, title, modified })
+} => ({ fileName, key: personalKey(fileName), title, modified })
 
 describe('splitTerms', () => {
   it('空白（全角も）で区切り、探す形に揃える', () => {
@@ -87,7 +90,7 @@ describe('removeTranscript と並び順', () => {
 
   it('タイトルに当たったものを上に、同じなら新しいものを上にする', () => {
     const hit = (fileName: string, matchedInTitle: boolean, modified: number): SearchHit => ({
-      fileName,
+      key: personalKey(fileName),
       title: '',
       kind: 'ticket' as const,
       snippet: '',
@@ -98,7 +101,7 @@ describe('removeTranscript と並び順', () => {
     expect(
       [hit('a', false, 3), hit('b', true, 1), hit('c', false, 5)]
         .sort(compareHits)
-        .map((h) => h.fileName)
+        .map((h) => pathOfKey(h.key))
     ).toEqual(['b', 'c', 'a'])
   })
 })

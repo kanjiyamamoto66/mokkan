@@ -198,6 +198,22 @@ code {
   vertical-align: bottom;
 }
 
+/* 「＋ 新規」の文字・テンプレートの名前・作る先のフォルダを、上下の中央で揃える。
+   印は小さい字で、はみ出しを隠す inline-block は下端が文字の並びの基準になるので、ふつうの行の並びでは下にずれる */
+.header .new-main .btn-label {
+  display: inline-flex;
+  align-items: center;
+  min-width: 0;
+}
+
+/* 「＋ 新規」の作る先のフォルダ（チームのフォルダを開いているときだけ）。ボタンの色の上でも読めるよう地の色を付ける */
+.header .new-target.tag-colored {
+  margin-left: 6px;
+  max-width: 8em;
+  background: var(--tag-bg);
+  font-weight: normal;
+}
+
 /* フォルダの場所は、狭いと数文字しか出ず欠けて見えるので、ほかの飾りより先に消す（場所は「フォルダを開く」の title に出る）。
    既定の窓（1280px）では消える */
 @container header (max-width: 1400px) {
@@ -656,6 +672,140 @@ button.has-dot::after {
 
 .from-note:not(.all-done) {
   color: var(--accent);
+}
+
+/* ---- ノートの一覧の下の「ファイル」の欄（notes/ の下の md 以外のファイル） ---- */
+
+.note-files {
+  margin-top: 12px;
+}
+
+.note-files > summary {
+  cursor: pointer;
+  padding: 4px 2px;
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.note-files > summary + .tickets {
+  margin-top: 4px;
+}
+
+.note-file-icon {
+  flex: none;
+  display: inline-flex;
+  color: var(--muted);
+}
+
+.note-files .ticket .dates {
+  font-variant-numeric: tabular-nums;
+}
+
+.note-files-hidden {
+  margin: 8px 2px 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+/* ---- ファイルの欄（編集画面の場所に出す） ---- */
+
+.note-file-detail {
+  padding: 16px;
+}
+
+.note-file-name {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin: 0 0 12px;
+  font-size: 18px;
+  word-break: break-all;
+}
+
+.note-file-detail dl {
+  display: grid;
+  grid-template-columns: max-content 1fr;
+  gap: 6px 16px;
+  margin: 0 0 12px;
+  font-size: 13px;
+}
+
+.note-file-detail dt {
+  color: var(--muted);
+}
+
+.note-file-detail dd {
+  margin: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.note-file-detail .hint {
+  margin: 0;
+  font-size: 12px;
+  color: var(--muted);
+}
+
+.note-file-detail .notice {
+  margin: 0;
+}
+
+.note-file-detail .notice p {
+  margin: 0;
+}
+
+/* PDF・画像のプレビュー（NoteFilePreview）。上に場所・大きさ・更新日時を1行で出し、残りをプレビューにする */
+.note-file-view .note-file-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 6px 16px;
+  font-size: 12px;
+  color: var(--muted);
+  border-bottom: 1px solid var(--border);
+}
+
+.note-file-view .note-file-meta .hint {
+  flex: 1 1 260px;
+  text-align: right;
+}
+
+.note-file-view .notice p {
+  margin: 0;
+}
+
+.note-file-preview {
+  flex: 1;
+  min-height: 320px;
+  width: 100%;
+  border: 0;
+  display: block;
+}
+
+.note-file-preview.image {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  overflow: auto;
+}
+
+.note-file-preview.image img {
+  max-width: 100%;
+  max-height: 100%;
+  object-fit: contain;
+}
+
+.note-file-preview-loading {
+  margin: 16px;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .empty {
@@ -1782,6 +1932,14 @@ body.pane-resizing {
   color: var(--muted);
 }
 
+/* まとめてアーカイブの、フォルダごとの件数 */
+.archive-folders {
+  margin: -6px 0 12px;
+  padding-left: 20px;
+  font-size: 12px;
+  color: var(--muted);
+}
+
 .dialog-field {
   display: flex;
   flex-direction: column;
@@ -1978,7 +2136,7 @@ body.pane-resizing {
   color: var(--muted);
 }
 
-.rule-state.different,
+.rule-state.older,
 .rule-state.missing {
   color: var(--accent);
 }
@@ -2271,6 +2429,8 @@ button.danger {
   right: 0;
   z-index: 25;
   min-width: 200px;
+  /* 作る先のフォルダの名前が長くても、下の注の文で広がりすぎない */
+  max-width: 320px;
   margin: 0;
   padding: 4px 0;
   list-style: none;
@@ -2288,6 +2448,8 @@ button.danger {
   background: transparent;
   padding: 6px 12px;
   text-align: left;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .new-templates button:hover {
@@ -3034,4 +3196,156 @@ button.danger {
   flex: none;
   padding: 0 8px;
   font-size: 12px;
+}
+
+/* どのフォルダのものかの印（FolderBadge）。色はタグと同じ作り方で、形は角を立てた枠にしてタグと見分ける */
+.folder-badge.tag-colored {
+  display: inline-block;
+  padding: 0 5px;
+  border: 1px solid var(--tag-stripe);
+  border-radius: 3px;
+  color: var(--tag-fg);
+  font-size: 0.8em;
+  line-height: 1.5;
+  white-space: nowrap;
+  max-width: 10em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  vertical-align: middle;
+}
+
+/* フォルダを選ぶボタン（一覧の絞り込み・検索の欄）。長い表示名で欄を押し広げないよう、印と同じく欠けさせる（名前は title） */
+.chip.folder-chip.tag-colored {
+  max-width: 12em;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  background: transparent;
+  border: 1px solid var(--tag-stripe);
+  border-radius: 4px;
+  color: var(--tag-fg);
+}
+
+.chip.folder-chip.tag-colored.on {
+  background: var(--tag-bg);
+  border-color: var(--accent);
+  box-shadow: inset 0 0 0 1px var(--accent);
+  font-weight: 600;
+}
+
+.mk-name .folder-badge,
+.calendar .folder-badge,
+.backlinks .folder-badge,
+.timetable-candidate-title .folder-badge,
+.timetable-label .folder-badge,
+.timetable-card .folder-badge {
+  margin-right: 4px;
+}
+
+.search-head .folder-badge,
+.link-suggest .folder-badge {
+  flex: none;
+}
+
+/* 検索の結果の欄の、探すフォルダの選択 */
+.search-folders {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px;
+  padding: 0 8px 6px;
+}
+
+/* 設定の画面の「フォルダ」（FolderSettings） */
+.folder-settings {
+  list-style: none;
+  margin: 8px 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.folder-setting {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+}
+
+.folder-setting-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+/* ボタンの文字は折り返さない（設定の窓が狭いときは、ボタンごと次の行に回す） */
+.folder-setting-head > button.ghost {
+  flex: none;
+  white-space: nowrap;
+}
+
+.folder-setting-head .spacer {
+  flex: 1;
+}
+
+.folder-kind {
+  font-size: 0.8em;
+  color: var(--muted);
+  min-width: 3em;
+}
+
+.folder-color.tag-colored {
+  width: 18px;
+  height: 18px;
+  padding: 0;
+  border: 1px solid var(--tag-stripe);
+  border-radius: 4px;
+  background: var(--tag-bg);
+  cursor: pointer;
+}
+
+.folder-label {
+  flex: 0 1 14em;
+  min-width: 6em;
+}
+
+.folder-path,
+.folder-status {
+  color: var(--muted);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.folder-status {
+  color: var(--danger);
+  white-space: normal;
+}
+
+/* チームのフォルダだけの自分の名前 */
+.folder-user-name {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 6px;
+  margin-top: 4px;
+  font-size: 0.9em;
+}
+
+.folder-user-name input {
+  flex: 0 1 14em;
+  min-width: 6em;
+}
+
+.folder-user-name small {
+  flex-basis: 100%;
+  color: var(--muted);
+}
+
+.folder-user-name small.folder-user-name-warn {
+  color: var(--danger);
 }

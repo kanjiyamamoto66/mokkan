@@ -3,6 +3,7 @@
 
 import { normalizeForSearch } from './links'
 import { ARCHIVE_PREFIX } from './archive'
+import type { FileKey, FolderId } from './folder'
 import { isNoteKey } from './note'
 import { splitFrontmatter } from './ticket'
 
@@ -10,7 +11,7 @@ export type SearchKind = 'ticket' | 'note' | 'archive'
 
 export interface SearchHit {
   /** チケット・ノートのキー */
-  fileName: string
+  key: FileKey
   title: string
   kind: SearchKind
   /** 当たった箇所の前後の文（1行）。タイトルだけに当たったときは空 */
@@ -25,6 +26,8 @@ export interface SearchHit {
 export interface SearchOptions {
   /** ノートの「文字起こし」も探すか（当たりが増えすぎるので、既定では探さない） */
   includeTranscript: boolean
+  /** 探すフォルダ（空・なしなら、開いているすべてのフォルダ）。画面から裏方に渡すときだけ使う */
+  folders?: FolderId[]
 }
 
 /** 検索の語の数の上限 */
@@ -81,7 +84,7 @@ function snippetAround(line: string, term: string): string {
  * @param terms splitTerms で分けた語
  */
 export function searchFile(
-  entry: { fileName: string; title: string; modified: number | null },
+  entry: { fileName: string; key: FileKey; title: string; modified: number | null },
   text: string,
   terms: string[],
   options: SearchOptions
@@ -99,7 +102,7 @@ export function searchFile(
   const first = terms.find((t) => normalized.includes(t)) ?? terms[0]
   const line = lines.find((l) => !isTitleLine(l) && normalizeForSearch(l).includes(first))
   return {
-    fileName: entry.fileName,
+    key: entry.key,
     title: entry.title,
     kind: kindOf(entry.fileName),
     snippet: line ? snippetAround(line, first) : '',

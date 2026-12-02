@@ -1,6 +1,7 @@
 // ノートの frontmatter を編集するフォーム（種類・日付・見直した日・フォルダ・作成者・タグ）と、このノートから起こしたチケット
 // 項目は変えたものだけを onChange で渡す
 
+import type { FileKey } from '../../../shared/folder'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import type { FieldUpdates } from '../../../shared/frontmatter'
 import type { FromNoteRequest } from '../../../shared/api'
@@ -15,6 +16,7 @@ import {
 } from '../../../shared/note'
 import { collectTags, formatDate, formatDateTime, type Ticket } from '../../../shared/ticket'
 import type { TagColors } from '../../../shared/tagColor'
+import { nameCandidates } from '../../../shared/members'
 import { NOTE_TYPE_HINTS, NOTE_TYPE_LABELS, STATUS_LABELS } from '../labels'
 import { saveTagColor } from '../tagStyle'
 import { CommitInput } from './PropertyForm'
@@ -24,11 +26,15 @@ interface Props {
   note: Note
   notes: Note[]
   tickets: Ticket[]
+  /** 開いているファイルのフォルダのメンバーの一覧（MEMBERS.md）。なければ null（担当者・作成者の候補はこれまでの名前） */
+  members: string[] | null
+  /** ノートのある mokkan のフォルダの表示名。フォルダが1つだけなら null（AI を起動するフォルダを添えない） */
+  folderLabel: string | null
   /** タグの色（TAGS.md） */
   tagColors: TagColors
   disabled?: boolean
   onChange: (updates: FieldUpdates) => void
-  onOpen: (fileName: string) => void
+  onOpen: (key: FileKey) => void
   /** タイトルを渡してチケットを起こす。作れなかったときは理由を返す */
   onCreateTicket: (
     title: string,
@@ -128,6 +134,8 @@ function NoteProperties({
   note,
   notes,
   tickets,
+  members,
+  folderLabel,
   tagColors,
   disabled,
   onChange,
@@ -140,21 +148,20 @@ function NoteProperties({
   onMove
 }: Props): React.JSX.Element {
   const allTags = useMemo(() => collectTags([...tickets, ...notes]), [tickets, notes])
-  // 作成者の候補（これまでに入力された名前）
+  // 作成者の候補（メンバーの一覧があればその名前、なければこれまでに入力された名前）
   const people = useMemo(
     () =>
-      [
-        ...new Set(
-          [
-            ...tickets.flatMap((t) => [...t.assignee, t.author]),
-            ...notes.map((n) => n.author)
-          ].filter((v): v is string => !!v)
-        )
-      ].sort((a, b) => a.localeCompare(b, 'ja')),
-    [tickets, notes]
+      nameCandidates(
+        members,
+        [
+          ...tickets.flatMap((t) => [...t.assignee, t.author]),
+          ...notes.map((n) => n.author)
+        ].filter((v): v is string => !!v)
+      ),
+    [members, tickets, notes]
   )
   // 編集画面のノートは画面で読み直したものなので、更新日時は裏方の一覧から取る
-  const modified = notes.find((n) => n.fileName === note.fileName)?.modified ?? null
+  const modified = notes.find((n) => n.key === note.key)?.modified ?? null
   const fromNote = useMemo(() => ticketsFromNote(note, tickets), [note, tickets])
   /** 「AI に頼む文をコピー」を押した直後か（ボタンの文字を「コピーしました」にする） */
   const [promptCopied, setPromptCopied] = useState(false)
@@ -170,7 +177,7 @@ function NoteProperties({
   const copyPrompt = async (): Promise<void> => {
     setCopyError(null)
     try {
-      await window.api.copyNotePrompt(note.fileName)
+      await window.api.copyNotePrompt(note.key)
       setPromptCopied(true)
       if (copiedTimer.current !== null) window.clearTimeout(copiedTimer.current)
       copiedTimer.current = window.setTimeout(() => setPromptCopied(false), 2000)
@@ -285,8 +292,8 @@ function NoteProperties({
         {fromNote.length > 0 && (
           <ul>
             {fromNote.map((t) => (
-              <li key={t.fileName}>
-                <button className="link" onClick={() => onOpen(t.fileName)}>
+              <li key={t.key}>
+                <button className="link" onClick={() => onOpen(t.key)}>
                   {t.title || '（タイトルなし）'}
                 </button>
                 {t.status && (
@@ -332,6 +339,9 @@ function NoteProperties({
           >
             {promptCopied ? 'コピーしました' : 'AI に頼む文をコピー'}
           </button>
+        )}
+        {promptCopied && folderLabel && (
+          <p className="dialog-note">「{folderLabel}」のフォルダで起動した AI に貼ってください。</p>
         )}
         {copyError && <p className="dialog-error">{copyError}</p>}
         {creating !== null && (

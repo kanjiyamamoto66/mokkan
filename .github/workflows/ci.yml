@@ -42,7 +42,7 @@ jobs:
       - run: npx electron-vite build
 
   # Mac でもテストが通るか、アプリを作って署名が正しく起動できるかを確かめる。
-  # 作ったアプリ（zip）は成果物として置き、Mac で試す人がダウンロードできるようにする
+  # 作ったアプリ（zip）は、main に入ったときだけ成果物として置き、Mac で試す人がダウンロードできるようにする
   mac:
     runs-on: macos-latest
     timeout-minutes: 30
@@ -65,15 +65,19 @@ jobs:
         env:
           MOKKAN_SMOKE_TEST: '1'
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # 成果物の置き場所には容量の上限があるので（zip は2つで約 250MB）、使いすぎないよう、
+      # PR では置かず、main に入ったときだけ1日置く。上限に当たっても、確かめた結果は失敗にしない
+      - if: github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mokkan-mac
           path: dist/mokkan-*-mac-*.zip
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
 
   # Linux でもテストが通るか、deb を作って入れ、起動できるかを確かめる。
-  # 作った deb は成果物として置き、Linux で試す人がダウンロードできるようにする
+  # 作った deb は、main に入ったときだけ成果物として置き、Linux で試す人がダウンロードできるようにする
   linux:
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -99,9 +103,12 @@ jobs:
 
       - run: bash scripts/smoke-linux.sh
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+      # Mac と同じく、PR では置かず、main に入ったときだけ1日置く（deb は約 100MB）
+      - if: github.event_name == 'push'
+        continue-on-error: true
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: mokkan-linux
           path: dist/mokkan-*-linux-amd64.deb
           if-no-files-found: error
-          retention-days: 14
+          retention-days: 1
